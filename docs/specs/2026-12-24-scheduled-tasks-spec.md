@@ -27,6 +27,7 @@ Goals:
 2. Manage schedules inside the playlist they belong to, because the playlist decides the repo and which workers can take the work.
 3. Survive restarts, suspends and clock jumps without lost schedules, duplicate runs or bursts.
 4. Stop spending on a schedule whose run failed until the operator re-activates it.
+5. Use one task form for everything: creating, editing, and turning a task into a schedule or back.
 
 Non-goals:
 
@@ -81,13 +82,13 @@ last_task: dependency-audit-20261222t1400z
 Audit dependencies and fix anything with a published advisory.
 ```
 
-`<id>` is derived from the title at creation, is unique within the playlist, and does not change when the title does.
+`<id>` is derived from the title at creation, or is the task's name when a task is converted (§9). It is unique among the playlist's schedules and does not change when the title does.
 
 **Operator-owned keys**
 
 | Key | Meaning |
 |---|---|
-| `title`, body | Copied to each run |
+| `title`, body (with its notes and original brief) | Copied to each run |
 | `schedule` | The rule (§5) |
 | `timezone` | IANA name; pre-filled with the manager host's zone |
 | `model`, `priority`, `repo`, `mcp`, `docs`, `draft`, `automerge` | Copied to each run, with their normal meanings and playlist defaults |
@@ -191,7 +192,7 @@ A paused schedule stays paused even if its run is later retried and lands; the o
 - Is refused while the failed run is still in a failed state, because it would pause again at once. The message links to the run and offers to delete it and re-activate in one step.
 
 **Changing the rule or timezone** sets `last_slot` (and `anchor`, for periodic rules) to now, so an edit never triggers an immediate run.
-Creating a schedule does the same.
+Creating a schedule, or converting a task into one, does the same.
 
 **A disabled playlist** creates no runs. Re-enabling it fast-forwards each active schedule in the same way.
 
@@ -219,15 +220,58 @@ The main queue has no default repo, so a schedule there must name one.
 
 | Operation | How |
 |---|---|
-| **Create** | "+ Add → New scheduled task…", or "+ New" on the tab |
-| **Read** | Click a row: full detail, next three slots, past runs |
-| **Update** | Edit in the same pane; applies to later runs |
+| **Create** | "+ Add → New task…", then set *Repeat* in the form |
+| **Read** | Click a row: the task form, plus next three slots and past runs |
+| **Update** | Edit in that form; applies to later runs |
+| **Schedule a task** | Open the task and set *Repeat* |
+| **Unschedule** | Open the schedule and set *Repeat* to *Never* |
 | **Delete** | Row menu. Asks first, and says whether a run is still open; that run is left alone |
 | **Pause / Re-activate** | Switch on the row |
 | **Run now** | Row menu. Creates a run immediately |
 
-**Editor.** The existing task form plus a timing section: *Every* (number and unit) or *At* (daily, chosen weekdays, or day of month, with a time and timezone).
-It previews the next three slots as computed by the server.
+**One form.** There is one task form and no separate "new scheduled task" command.
+Its settings gain a *Repeat* control:
+
+```
+Repeat   [ Never | Every… | At… ]
+         Mon Wed Fri   at 00:00   Pacific/Guam
+         Next: Fri 25 Dec 00:00 · Mon 28 Dec 00:00 · Wed 30 Dec 00:00
+```
+
+- *Never* is the default and gives an ordinary task.
+- *Every* takes a number and unit. *At* takes daily, chosen weekdays or a day of the month, with a time and timezone.
+- The next three slots are computed by the server.
+- While *Repeat* is set, the Status control offers Active and Paused in place of the task states, and the "no changes" choice (§7) appears.
+- Workflow, loop, split, evergreen and attachments cannot be combined with *Repeat*. Whichever is set disables the other and says why; nothing is dropped silently.
+- "Enhance" rewrites the brief once, when the task or schedule is created, not on every run.
+
+Save looks at *Repeat* and creates, updates or converts as needed:
+
+| Opened as | *Repeat* on save | Result |
+|---|---|---|
+| New | Never | A task |
+| New | Set | A schedule |
+| Task | Set | The task becomes a schedule |
+| Schedule | Set | The schedule is updated |
+| Schedule | Never | The schedule becomes a task |
+
+**Task to schedule.** The task leaves Up Next and becomes the template, with every other edit in the form applied.
+Its first run is at the next slot; *Run now* covers wanting one immediately.
+Any failed state, hold or retry counter is cleared, because the operator is choosing to start afresh.
+A disabled task becomes a paused schedule and any other an active one, unless the operator picks otherwise.
+Past attempts stay in History under the task's name.
+
+**Schedule to task.** The schedule is removed and exactly one task is left in the playlist:
+
+- With no open run, a new task is added where any new task goes. An active schedule gives a ready task and a paused one a disabled task, unless the operator picks otherwise. A ready task can start as soon as a worker is free, and the form says so.
+- With an open run, that run becomes the task. It takes the form's contents and keeps its name, place and state, so no second copy is created.
+
+A newly added task uses the schedule's id as its name, with a number added if that name is taken. Past runs keep their history.
+
+**Limits.** A running task cannot be converted, as it already cannot be edited; nor can a schedule be unscheduled while its run is running.
+A task that a schedule created shows "Created by *Dependency audit*", linked, in place of *Repeat*. Editing it changes that run only.
+
+Each conversion is one tasks-repo executor job and one commit, so a crash leaves either the task or the schedule, never both or neither.
 
 **Run now** names its run `<id>-run-<time in UTC>`, leaves `last_slot` alone, and is refused while a run is open.
 It works on a paused schedule without re-activating it.
@@ -244,12 +288,16 @@ If `last_slot` is in the future, left behind by a clock that was once wrong, the
 ## 10. Interfaces
 
 All endpoints take `?queue=`, like the task endpoints.
+The form saves through the task endpoints, or `PATCH /api/schedules/{id}` when it opened a schedule, and the server decides what to write.
+The response names the kind and id of the result.
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/schedules` | List, with computed next slot, state and last result |
-| `POST /api/schedules` | Create |
-| `GET`, `PATCH`, `DELETE /api/schedules/{id}` | Read, edit, delete |
+| `POST /api/tasks` | Existing. With a `schedule` value, creates a schedule instead of a task |
+| `PATCH /api/tasks/{task}` | Existing. With a `schedule` value, converts the task |
+| `GET`, `DELETE /api/schedules/{id}` | Read (same shape as a task, so the form can load it), delete |
+| `PATCH /api/schedules/{id}` | Edit. With `schedule: null`, converts to a task |
 | `POST /api/schedules/{id}/pause`, `/resume` | Change status; `resume` accepts "delete the failed run" |
 | `POST /api/schedules/{id}/run` | Run now |
 | `POST /api/schedules/{id}/reset-position` | Set `last_slot` to now |
@@ -257,14 +305,19 @@ All endpoints take `?queue=`, like the task endpoints.
 
 Changes reach open browsers over the existing event stream.
 
+`POST /api/tasks` must first accept every setting the form shows.
+Today the create form sends `model`, `automerge`, `draft`, `evergreen` and `disabled`, but `TaskCreate` does not declare them and they are dropped; notes are not sent at all.
+A schedule would repeat that loss on every run.
+
 | Component | Responsibility |
 |---|---|
 | `schedules.py` (new) | Rule parsing, slot arithmetic, schedule file I/O; no server dependencies |
 | `manager/api_schedules.py` (new) | The endpoints above |
+| `manager/api_operator.py` | `schedule` on task create and edit; the missing create fields |
 | `manager/reconciler.py` | The firing duty |
 | `transitions.py`, `lifecycle.py` | The no-change policy |
 | `manager/store.py`, `manager/store_sqlite.py`, one migration | The `attempts.schedule` column |
-| `assets/ui/` | The Scheduled tab, editor and badges |
+| `assets/ui/` | The Scheduled tab, *Repeat* in the task form, and badges |
 
 `zoneinfo` from the standard library is sufficient, so there is no new dependency.
 
@@ -278,6 +331,8 @@ Changes reach open browsers over the existing event stream.
 | Rule and position | The schedule file | Postgres: position and brief could not be committed together, and it would be lost without a DSN |
 | Run history | Postgres, linked by a column | Listing runs in the schedule file: duplicates attempts and adds commits |
 | Management surface | A tab in the playlist's Up Next | A global Schedules screen: separates a schedule from the repo and workers it depends on. The playlist info page: hides daily controls behind settings |
+| Creating and editing | One task form with a *Repeat* setting (operator) | A separate scheduled-task form or menu item: two forms to keep in step, and no natural way to convert |
+| Unscheduling with an open run | The run becomes the task | Adding a new task beside it: the same work would run twice |
 | Timezone | Stored per schedule | One global setting: changing it would silently move every schedule |
 | Rule format | Short phrases | Cron: needs a parser, is hard to read, and cannot express every interval |
 | Interval grid | Fixed from `anchor` | From the last completion: drifts, and stalls behind a waiting run |
@@ -310,6 +365,11 @@ Everything else can change later without migrating data.
 13. Renaming a playlist keeps its schedules, their position and their run history.
 14. Deleting a schedule leaves its open run and past history in place.
 15. Without Postgres, schedules still fire correctly after a restart; only history is lost.
+16. "+ Add" has one "New task…" entry; saving it creates a task with *Repeat* at *Never* and a schedule otherwise.
+17. Setting *Repeat* on a queued task removes it from Up Next, adds it to Scheduled with the same title, brief and settings, and creates no run until the next slot.
+18. Setting *Repeat* to *Never* leaves exactly one task and no schedule, whether or not a run was open.
+19. Converting a task to a schedule and back preserves its title, brief, notes and settings.
+20. Every setting chosen in the form is present in the created task or schedule, including model and automerge.
 
 ## 14. Open questions
 
