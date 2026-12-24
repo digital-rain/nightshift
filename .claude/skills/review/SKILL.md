@@ -54,7 +54,7 @@ Read the diff and the touched files' surroundings; identify which architecture-o
 
 ## Lens 2 + 3: Deep audit (on request — "thermo", "deep audit", pre-merge on risky branches)
 
-Launch two parallel read-only subagents, each given the diff, the scope rules above, and one lens (run the lenses sequentially yourself if your harness has no subagents); synthesize findings-first, deduplicated, resolving disagreements with your own judgment.
+Launch two parallel read-only subagents, each given the diff, the scope rules above, and one lens on `opus` (run the lenses sequentially yourself if your harness has no subagents); synthesize findings-first, deduplicated, resolving disagreements with your own judgment.
 Order the synthesis: correctness/security, then structural regressions and missed simplifications, then boundary/type problems, then size and legibility.
 
 **Correctness and security.**

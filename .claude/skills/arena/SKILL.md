@@ -18,6 +18,7 @@ The N candidates receive the same prompt, so the prompt is the contract — get 
    The rubric is the picker's tool; candidates see only the task.
 3. Pick the runners: 3 by default, more when the arena spans multiple design directions.
    Prefer different model families when the harness lets you choose; same model N times is fine when the work is generation-bound rather than judgment-sensitive.
+   In Claude Code, name a model on every runner: `sonnet`, with at most one `opus` when the task is judgment-sensitive.
    Never hardcode model ids — use what your harness offers; with no subagents at all, produce the candidates yourself sequentially from genuinely different starting frames.
 4. Assign output paths: each candidate writes to its own directory under `/tmp/_candidates/<slug>/candidate-<n>/` — never into the repo.
    Use a git worktree per candidate only when a candidate must run the build or tests to produce its artifact.

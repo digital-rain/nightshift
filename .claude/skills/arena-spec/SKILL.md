@@ -18,6 +18,7 @@ This skill sets the arena's parameters for spec work:
 
 - **The task each candidate gets:** the operator's problem statement, verbatim, plus any grounding the operator attached (files, repo-relative paths). Candidates propose a design idea — the shape of a solution with its rationale and rejected alternatives — not a full spec and not an implementation.
 - **N = 5 candidates** by default; the operator's request overrides.
+  In Claude Code, run four on `sonnet` and one on `opus`.
 - **Scoring criteria:** develop them for *this* problem before fan-out, and state them in the final output — the operator grades the arena partly by whether the criteria were right.
 - **Synthesis:** pick the strongest idea as the base and integrate the best portions of the other top ideas into it; the synthesis note records what was taken from where and what was rejected.
 

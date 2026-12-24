@@ -41,5 +41,5 @@ Table rows are presumptive blockers unless the author justifies them. Be direct,
 ## Orchestration
 
 1. Scope from the request, PR, or current branch; gather the diff plus enough context that reviewers don't guess.
-2. One background subagent per lens, launched together, each given the Scope section plus its lens, the same diff, and instructions to return prioritized findings with file references and evidence.
+2. One background subagent per lens on `opus`, launched together, each given the Scope section plus its lens, the same diff, and instructions to return prioritized findings with file references and evidence.
 3. Synthesize findings-first, deduplicated; overlapping findings weigh heavier; resolve disagreements with your own judgment. Order: correctness/security, then structural regressions and missed simplifications, then boundary/type problems, then size and legibility.
