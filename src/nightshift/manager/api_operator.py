@@ -119,7 +119,21 @@ class TransportRequest(BaseModel):
 class TaskCreate(BaseModel):
     title: str
     text: str
+    # Status and PR/attribute switches from the create pane. The UI sends one
+    # payload with everything the pane shows, and pydantic drops undeclared
+    # keys without an error, so every control needs a field here.
+    disabled: bool | None = None
     quarantined: bool | None = None
+    failed: bool | None = None
+    completed: bool | None = None
+    evergreen: bool | None = None
+    automerge: bool | None = None
+    draft: bool | None = None
+    split: bool | None = None
+    # "" / "default" writes no key, so the task inherits the config default.
+    # Omitted ⇒ the task template's value stands.
+    model: str | None = None
+    notes: str | None = None
     # Optional per-task repo override (defaults to the queue's repo). Written as
     # an editable frontmatter meta key on the new brief.
     repo: str | None = None
@@ -514,18 +528,23 @@ def register_operator_api(
             return JSONResponse({"error": str(exc)}, status_code=400)
         except FileExistsError as exc:
             return JSONResponse({"error": f"task already exists: {exc}"}, status_code=409)
-        if enhance_telemetry is not None:
-            await _store().record_enhancement(
-                uuid.uuid4().hex,
-                queue=target,
-                task=created["task"],
-                ok=True,
-                **enhance_telemetry,
-            )
-        # Apply optional frontmatter fields from the create pane (repo
-        # override, priority, loop mode, enhancement attribution) to the
-        # freshly created file.
+        # Apply the create pane's settings to the freshly created file. No
+        # await may come between the create above and this write: a worker
+        # polling in the gap would be handed a task the operator disabled.
         meta_changes: dict[str, object | None] = {}
+        for key in ("automerge", "draft", "split"):
+            if (flag := getattr(body, key)) is not None:
+                meta_changes[key] = flag
+        # Off is the absence of these keys, so only a set flag is written.
+        for key in ("disabled", "quarantined", "failed", "completed", "evergreen"):
+            if getattr(body, key):
+                meta_changes[key] = True
+        if body.model is not None:
+            meta_changes["model"] = (
+                None if body.model in ("", "default") else body.model
+            )
+        if body.notes:
+            meta_changes["notes"] = body.notes
         if repo_override is not None:
             meta_changes["repo"] = repo_override
         if priority is not None:
@@ -547,10 +566,15 @@ def register_operator_api(
                 list(body.attachments) if body.attachments else None
             )
         if meta_changes:
-            with contextlib.suppress(FileNotFoundError, ValueError):
-                set_task_meta(
-                    tasks_root, created["task"], meta_changes, target_rel
-                )
+            set_task_meta(tasks_root, created["task"], meta_changes, target_rel)
+        if enhance_telemetry is not None:
+            await _store().record_enhancement(
+                uuid.uuid4().hex,
+                queue=target,
+                task=created["task"],
+                ok=True,
+                **enhance_telemetry,
+            )
         await _commit(f"nightshift: create task {created['task']}")
         await _emit("queue_changed", queue=target, task=created.get("task"))
         return JSONResponse(created)

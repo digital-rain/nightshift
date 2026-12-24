@@ -1245,6 +1245,56 @@ def test_post_task_without_enhance_never_calls_the_model(
         assert client.get("/api/stats").json()["enhancements"]["total"] == 0
 
 
+def test_post_task_keeps_every_create_pane_setting(tmp_path: Path) -> None:
+    """Everything the New Task form shows reaches the brief. Undeclared keys used
+    to be dropped silently, so the created task ignored the operator's choices."""
+    workspace = _seed(tmp_path, {})
+    with _client(workspace) as client:
+        r = client.post(
+            "/api/tasks",
+            json={
+                "title": "Chosen", "text": "spec", "notes": "ask Sam first",
+                "disabled": True, "evergreen": True, "automerge": False,
+                "draft": True, "split": True, "model": "claude-code/claude-opus-5",
+            },
+        )
+        assert r.status_code == 200
+        brief = client.get("/api/tasks/chosen").json()
+        raw = brief["frontmatter_raw"]
+        assert brief["body"] == "spec"
+        assert brief["notes"] == "ask Sam first"
+        assert brief["disabled"] is True
+        assert raw["evergreen"] is True
+        assert raw["automerge"] is False
+        assert raw["draft"] is True
+        assert raw["split"] is True
+        assert raw["model"] == "claude-code/claude-opus-5"
+
+
+@pytest.mark.parametrize("status", ["quarantined", "failed", "completed"])
+def test_post_task_keeps_the_chosen_status(tmp_path: Path, status: str) -> None:
+    workspace = _seed(tmp_path, {})
+    with _client(workspace) as client:
+        client.post("/api/tasks", json={"title": "Held", "text": "x", status: True})
+        assert client.get("/api/tasks/held").json()[status] is True
+
+
+def test_post_task_default_model_inherits_and_off_flags_add_no_keys(
+    tmp_path: Path,
+) -> None:
+    workspace = _seed(tmp_path, {})
+    with _client(workspace) as client:
+        client.post(
+            "/api/tasks",
+            json={
+                "title": "Plain", "text": "x", "model": "default",
+                "disabled": False, "evergreen": False, "notes": "",
+            },
+        )
+        raw = client.get("/api/tasks/plain").json()["frontmatter_raw"]
+        assert not {"model", "disabled", "evergreen"} & set(raw)
+
+
 def test_patch_task_edits_original_brief(tmp_path: Path) -> None:
     workspace = _seed(tmp_path, {})
     with _client(workspace) as client:
