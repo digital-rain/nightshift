@@ -30,7 +30,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
 
 from nightshift import playlists as playlists_mod
@@ -59,6 +59,17 @@ from nightshift.workflows import load_workflows
 # --------------------------------------------------------------------------- #
 # App factory
 # --------------------------------------------------------------------------- #
+
+
+class UiFiles(StaticFiles):
+    """The operator UI. Without ``no-cache`` a browser may keep running an old
+    ``app.js`` after an update, even across a reload; with it, each load
+    revalidates by ETag and unchanged files still cost only a 304."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def create_app(
@@ -428,6 +439,6 @@ def create_app(
     # ----- static UI ------------------------------------------------------- #
 
     if UI_DIR.exists():
-        app.mount("/", StaticFiles(directory=str(UI_DIR), html=True), name="ui")
+        app.mount("/", UiFiles(directory=str(UI_DIR), html=True), name="ui")
 
     return app
