@@ -1,7 +1,7 @@
 # Nightshift — Periodic and scheduled tasks: options
 
 **Subject:** How to run tasks on an interval (hourly, daily, weekly) and at repeating points in time (5pm daily; midnight Mon/Wed/Fri; 2pm on the 3rd of each month).
-**Status:** Options and recommendation; nothing is implemented. The spec follows once the operator has settled the decisions in §5.
+**Status:** Decided 2026-12-24: option A. `2026-12-24-scheduled-tasks-spec.md` is the design of record and overrides §3–§5 where they differ.
 **Relationship:** `2026-07-04-loop-tasks.md` repeats a task until it is done; this repeats a task by time. The arena record is `2026-12-24-scheduled-tasks-options.arena-note.md`.
 
 Paths are relative to `src/nightshift/`.
