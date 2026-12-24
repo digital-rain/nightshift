@@ -1,0 +1,95 @@
+diff --git a/src/nightshift/lifecycle.py b/src/nightshift/lifecycle.py
+index 489dc7c..5bcaa25 100644
+--- a/src/nightshift/lifecycle.py
++++ b/src/nightshift/lifecycle.py
+@@ -458,6 +458,7 @@ class SubmitPolicy:
+     evergreen: bool = False               # brief survives a land (never dropped)
+     auto_resolve: bool = False            # cfg.auto_resolve
+     pr_mode: bool = False                 # effective landing mode is PR
++    no_change_ok: bool = False            # a run that changes nothing succeeded
+     # Workflow step context (None on non-workflow submits). When set,
+     # ``on_submit`` delegates to ``on_workflow_step``.
+     workflow_step: WorkflowStepPolicy | None = None
+diff --git a/src/nightshift/manager/api_worker.py b/src/nightshift/manager/api_worker.py
+index e81bd50..0985c4e 100644
+--- a/src/nightshift/manager/api_worker.py
++++ b/src/nightshift/manager/api_worker.py
+@@ -106,6 +106,7 @@ from nightshift.manager.work_orders import (
+ )
+ from nightshift.model_id import provider_of
+ from nightshift.queue_config import ci_monitoring_enabled
++from nightshift.schedules import RUN_KIND
+ from nightshift.spawn_daily import (
+     is_failed,
+     load_queue_config,
+@@ -859,6 +860,9 @@ def register_worker_api(
+             evergreen=evergreen,
+             auto_resolve=cfg.auto_resolve,
+             pr_mode=effective_mode is LandingMode.PR,
++            no_change_ok=(
++                meta.get("kind") == RUN_KIND and meta.get("no_change") != "failure"
++            ),
+             workflow_step=workflow_step_policy,
+         )
+         ref = AttemptRef(id=run_id, queue=queue, task=body.task)
+diff --git a/src/nightshift/transitions.py b/src/nightshift/transitions.py
+index ae9fbb1..8de5d11 100644
+--- a/src/nightshift/transitions.py
++++ b/src/nightshift/transitions.py
+@@ -413,8 +413,31 @@ def _no_change_transition(
+     ref: AttemptRef, outcome: Outcome, policy: SubmitPolicy
+ ) -> Transition:
+     """Completed but nothing landed and main didn't advance: record success
+-    with no commit; the run still counts toward the quarantine counter."""
++    with no commit; the run still counts toward the quarantine counter, unless
++    ``policy.no_change_ok`` says that finding nothing to do is a success."""
+     result_line = outcome.result_line or "no changes"
++    if policy.no_change_ok:
++        return Transition(
++            ref=ref,
++            fields=dict(result_line=result_line, **_base_run_fields(outcome)),
++            state=AttemptState.NO_CHANGE,
++            effects=TaskEffects(
++                clear_hold=True,
++                progress=Progress.RESET,
++                drop_brief=not policy.evergreen,
++            ),
++            events=(
++                TransitionEvent(
++                    "task_result", run_id=ref.id, queue=ref.queue, task=ref.task,
++                    payload={"status": "completed", "result_line": result_line},
++                ),
++                TransitionEvent("queue_changed", queue=ref.queue),
++            ),
++            response={
++                "landed": False, "status": "completed",
++                "no_changes": True, "quarantined": False,
++            },
++        )
+     quarantined, frontmatter, events, pause, watch, backoff = _failure_ladder(
+         ref, policy,
+         quarantine_detail="no changes produced",
+diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
+index 41749c6..395efc7 100644
+--- a/tests/test_lifecycle.py
++++ b/tests/test_lifecycle.py
+@@ -699,6 +699,19 @@ def test_nothing_to_land_records_no_changes_and_counts_as_failure() -> None:
+     }
+ 
+ 
++def test_nothing_to_land_is_a_success_when_the_policy_allows_it() -> None:
++    out = _outcome(RunStatus.COMPLETED, landable=False)
++    policy = SubmitPolicy(
++        no_change_ok=True, attempts_without_progress=5, was_retry=True, watch_armed=True
++    )
++    t = on_land_result(REF, out, _no_change(), policy)
++    assert t.state is AttemptState.NO_CHANGE
++    assert t.effects.progress is Progress.RESET
++    assert t.effects.clear_hold and t.effects.drop_brief
++    assert t.effects.frontmatter == ()
++    assert t.effects.watch_armed is None and t.effects.pause_queue is None
++
++
+ def test_nothing_to_land_keeps_the_workers_result_line() -> None:
+     out = _outcome(
+         RunStatus.COMPLETED, landable=False,

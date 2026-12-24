@@ -1,0 +1,878 @@
+diff --git a/src/nightshift/manager/api_operator.py b/src/nightshift/manager/api_operator.py
+index 066f296..92ac153 100644
+--- a/src/nightshift/manager/api_operator.py
++++ b/src/nightshift/manager/api_operator.py
+@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
+ from pydantic import BaseModel
+ 
+ from nightshift import playlists as playlists_mod
+-from nightshift import repos
++from nightshift import repos, schedules
+ from nightshift.config.manager import ManagerConfig
+ from nightshift.config.validate import build_get_response, validate_delta, write_delta
+ from nightshift.enhance import EnhanceError, enhance_brief
+@@ -36,6 +36,7 @@ from nightshift.manager import failure_policy
+ from nightshift.manager.api_documents import register_documents_api
+ from nightshift.manager.api_playlists import register_playlist_api
+ from nightshift.manager.api_repo_tasks import register_repo_tasks_api
++from nightshift.manager.api_schedules import register_schedules_api, run_failed
+ from nightshift.manager.registry import Registry
+ from nightshift.manager.scheduler import queue_label
+ from nightshift.manager.store import NightshiftStore
+@@ -46,6 +47,7 @@ from nightshift.manager.wire import (
+     jsonable,
+     normalize_repo,
+ )
++from nightshift.manager.work_orders import task_meta
+ from nightshift.queue_config import (
+     load_play_priorities,
+     load_sort_mode,
+@@ -157,6 +159,11 @@ class TaskCreate(BaseModel):
+     # :func:`set_task_meta` (compact JSON — Phase 1 encoding).
+     docs: list[str | dict[str, Any]] | None = None
+     attachments: list[str | dict[str, Any]] | None = None
++    # The form's Repeat setting. A ``schedule`` rule makes this a schedule
++    # rather than a task; the other two only mean something alongside it.
++    schedule: str | None = None
++    timezone: str | None = None
++    no_change: str | None = None
+ 
+ 
+ class TaskUpdate(BaseModel):
+@@ -197,6 +204,11 @@ class TaskUpdate(BaseModel):
+     # ``{path, range?, as?, steps?}``.
+     docs: list[str | dict[str, Any]] | None = None
+     attachments: list[str | dict[str, Any]] | None = None
++    # The form's Repeat setting. A ``schedule`` rule makes this a schedule
++    # rather than a task; the other two only mean something alongside it.
++    schedule: str | None = None
++    timezone: str | None = None
++    no_change: str | None = None
+ 
+ 
+ class RunRating(BaseModel):
+@@ -211,6 +223,9 @@ class RunNotes(BaseModel):
+     notes: str | None = None
+ 
+ 
++_TIMING_FIELDS = ("schedule", "timezone", "no_change")
++
++
+ def _validate_priority(value: object) -> int:
+     """Coerce a request's priority to an int in ``[MIN_PRIORITY, MAX_PRIORITY]``,
+     raising ``ValueError`` (surfaced as a 400) for out-of-range/non-int input."""
+@@ -257,6 +272,35 @@ def _workspace_tier(workspace: Path) -> dict:
+     }
+ 
+ 
++def _task_changes(fields: dict[str, Any]) -> dict[str, object | None]:
++    """The task form's fields as frontmatter/content changes. The Repeat fields
++    are left out: they decide what is written, not how."""
++    changes: dict[str, object | None] = {}
++    for key, value in fields.items():
++        if key in _TIMING_FIELDS:
++            continue
++        if key == "model":
++            # "" / "default" clears the key so the task inherits the default.
++            changes["model"] = None if value in (None, "", "default") else value
++        elif key == "priority":
++            if value is not None:
++                changes["priority"] = _validate_priority(value)
++        elif key == "repo":
++            # "" / "default" clears the override → inherit the queue repo.
++            changes["repo"] = normalize_repo(value)
++        elif key in ("workflow", "planner_model"):
++            # "" clears the workflow selection (a plain task again).
++            changes[key] = value or None
++        elif key in ("docs", "attachments"):
++            # An empty list clears the key so the task returns to
++            # "no docs" (byte-identical to pre-feature); a populated
++            # list is written as compact JSON via _render_meta_value.
++            changes[key] = list(value) if value else None
++        else:
++            changes[key] = value
++    return changes
++
++
+ def register_operator_api(
+     app: FastAPI,
+     *,
+@@ -293,6 +337,34 @@ def register_operator_api(
+             _executors.submit(tasks_repo, partial(commit_tasks, tasks_root, message))
+         )
+ 
++    async def _tasks_job(message: str, change: Callable[[], Any]) -> Any:
++        """Run a content-store change and its commit as one tasks-repo job, so
++        neither the reconciler nor another edit can land between the two."""
++
++        def job() -> Any:
++            result = change()
++            commit_tasks(tasks_root, message)
++            return result
++
++        return await asyncio.wrap_future(_executors.submit(tasks_repo, job))
++
++    def _timing(body: TaskCreate | TaskUpdate) -> dict[str, str]:
++        return {
++            "rule": body.schedule or "",
++            "timezone": body.timezone or "",
++            "no_change": body.no_change or "success",
++        }
++
++    def _require_repo(queue: str | None, repo: object) -> None:
++        if not (repo or _queue_repo(queue)):
++            raise ValueError("choose a repo: this queue has no default")
++
++    async def _is_running(queue: str | None, task: str) -> bool:
++        return any(
++            a["task"] == task and _queue_from_label(a.get("queue")) == queue
++            for a in await _store().live_attempts()
++        )
++
+     def _resolve_queue(queue: str | None) -> str | None:
+         """Operator API queue resolution: absent param (None) falls back to the
+         focused queue so ``GET /api/queue`` returns the active playlist's tasks.
+@@ -520,17 +592,7 @@ def register_operator_api(
+                 "output_tokens": usage.get("output_tokens"),
+                 "duration_ms": int((time.monotonic() - started) * 1000),
+             }
+-        try:
+-            created = create_task(
+-                tasks_root, body.title, text, target_rel, original=original
+-            )
+-        except ValueError as exc:
+-            return JSONResponse({"error": str(exc)}, status_code=400)
+-        except FileExistsError as exc:
+-            return JSONResponse({"error": f"task already exists: {exc}"}, status_code=409)
+-        # Apply the create pane's settings to the freshly created file. No
+-        # await may come between the create above and this write: a worker
+-        # polling in the gap would be handed a task the operator disabled.
++        # The create pane's settings, as frontmatter.
+         meta_changes: dict[str, object | None] = {}
+         for key in ("automerge", "draft", "split"):
+             if (flag := getattr(body, key)) is not None:
+@@ -565,8 +627,35 @@ def register_operator_api(
+             meta_changes["attachments"] = (
+                 list(body.attachments) if body.attachments else None
+             )
+-        if meta_changes:
+-            set_task_meta(tasks_root, created["task"], meta_changes, target_rel)
++        if body.schedule:
++            try:
++                _require_repo(target, repo_override)
++                schedule_id = await _tasks_job(
++                    f"nightshift: create schedule {body.title.strip()}",
++                    partial(
++                        schedules.create_schedule, tasks_root, target_rel,
++                        title=body.title, text=text, original=original,
++                        meta=meta_changes, now=datetime.now(UTC),
++                        **_timing(body),
++                    ),
++                )
++            except ValueError as exc:
++                return JSONResponse({"error": str(exc)}, status_code=400)
++            created = {"kind": "schedule", "id": schedule_id, "task": None}
++        else:
++            try:
++                created = create_task(
++                    tasks_root, body.title, text, target_rel, original=original
++                )
++            except ValueError as exc:
++                return JSONResponse({"error": str(exc)}, status_code=400)
++            except FileExistsError as exc:
++                return JSONResponse({"error": f"task already exists: {exc}"}, status_code=409)
++            # No await may come between the create and this write: a worker
++            # polling in the gap would be handed a task the operator disabled.
++            if meta_changes:
++                set_task_meta(tasks_root, created["task"], meta_changes, target_rel)
++            created |= {"kind": "task", "id": created["task"]}
+         if enhance_telemetry is not None:
+             await _store().record_enhancement(
+                 uuid.uuid4().hex,
+@@ -575,7 +664,8 @@ def register_operator_api(
+                 ok=True,
+                 **enhance_telemetry,
+             )
+-        await _commit(f"nightshift: create task {created['task']}")
++        if created["kind"] == "task":
++            await _commit(f"nightshift: create task {created['task']}")
+         await _emit("queue_changed", queue=target, task=created.get("task"))
+         return JSONResponse(created)
+ 
+@@ -591,30 +681,36 @@ def register_operator_api(
+         fields = body.model_dump(exclude_unset=True)
+         if not fields:
+             return JSONResponse({"error": "no fields to update"}, status_code=400)
+-        changes: dict[str, object | None] = {}
+         try:
+-            for key, value in fields.items():
+-                if key == "model":
+-                    # "" / "default" clears the key so the task inherits the default.
+-                    changes["model"] = None if value in (None, "", "default") else value
+-                elif key == "priority":
+-                    if value is not None:
+-                        changes["priority"] = _validate_priority(value)
+-                elif key == "repo":
+-                    # "" / "default" clears the override → inherit the queue repo.
+-                    changes["repo"] = normalize_repo(value)
+-                elif key in ("workflow", "planner_model"):
+-                    # "" clears the workflow selection (a plain task again).
+-                    changes[key] = value or None
+-                elif key in ("docs", "attachments"):
+-                    # An empty list clears the key so the task returns to
+-                    # "no docs" (byte-identical to pre-feature); a populated
+-                    # list is written as compact JSON via _render_meta_value.
+-                    changes[key] = list(value) if value else None
+-                else:
+-                    changes[key] = value
++            changes = _task_changes(fields)
+         except ValueError as exc:
+             return JSONResponse({"error": str(exc)}, status_code=400)
++        if body.schedule:
++            if await _is_running(target, task):
++                return JSONResponse(
++                    {"error": "stop the run before scheduling this task"},
++                    status_code=409,
++                )
++            try:
++                _require_repo(target, changes.get(
++                    "repo", task_meta(tasks_root, task, target).get("repo")
++                ))
++                schedule_id = await _tasks_job(
++                    f"nightshift: schedule task {task}",
++                    partial(
++                        schedules.task_to_schedule, tasks_root, target_rel, task,
++                        changes=changes, now=datetime.now(UTC), **_timing(body),
++                    ),
++                )
++            except FileNotFoundError:
++                return JSONResponse({"error": "task not found"}, status_code=404)
++            except ValueError as exc:
++                return JSONResponse({"error": str(exc)}, status_code=400)
++            # Scheduling starts afresh: no hold or retry counter carries over.
++            _queue_failure_state.pop(queue_label(target), None)
++            await _store().clear_task_state(target, task, reset_progress=True)
++            await _emit("queue_changed", queue=target, task=task)
++            return JSONResponse({"kind": "schedule", "id": schedule_id})
+         if "disabled" in changes and not changes.get("disabled"):
+             try:
+                 current = read_task(tasks_root, task, target_rel)
+@@ -656,6 +752,68 @@ def register_operator_api(
+         await _emit("queue_changed", queue=target, task=task)
+         return JSONResponse(updated)
+ 
++    @app.patch("/api/schedules/{schedule_id}")
++    async def patch_schedule(
++        schedule_id: str, body: TaskUpdate, queue: str | None = None
++    ) -> JSONResponse:
++        """Save the task form opened on a schedule. ``schedule: null`` (Repeat
++        set to Never) turns it into a task."""
++        target = _resolve_queue(queue)
++        target_rel = playlists_mod.tasks_rel(target)
++        fields = body.model_dump(exclude_unset=True)
++        try:
++            changes = _task_changes(fields)
++            brief = schedules.schedule_brief(tasks_root, target_rel, schedule_id)
++            run = schedules.open_runs(tasks_root, target_rel).get(schedule_id)
++            if fields.get("schedule"):
++                _require_repo(
++                    target, changes.get("repo", brief["frontmatter_raw"].get("repo"))
++                )
++                paused = brief["frontmatter_raw"].get("status") == schedules.PAUSED
++                if (
++                    paused and changes.get("disabled") is False
++                    and run is not None
++                    and await run_failed(_store(), target, schedule_id, run)
++                ):
++                    return JSONResponse(
++                        {"error": "its last run is still failed",
++                         "failed_run": run.task},
++                        status_code=409,
++                    )
++                await _tasks_job(
++                    f"nightshift: edit schedule {schedule_id}",
++                    partial(
++                        schedules.update_schedule, tasks_root, target_rel,
++                        schedule_id, changes=changes, now=datetime.now(UTC),
++                        **_timing(body),
++                    ),
++                )
++                saved = {"kind": "schedule", "id": schedule_id}
++            elif "schedule" in fields:
++                if run is not None and await _is_running(target, run.task):
++                    return JSONResponse(
++                        {"error": "its run is in progress; stop it or wait"},
++                        status_code=409,
++                    )
++                name = await _tasks_job(
++                    f"nightshift: unschedule {schedule_id}",
++                    partial(
++                        schedules.schedule_to_task, tasks_root, target_rel,
++                        schedule_id, changes=changes,
++                    ),
++                )
++                saved = {"kind": "task", "id": name}
++            else:
++                return JSONResponse(
++                    {"error": "schedule is required"}, status_code=400
++                )
++        except FileNotFoundError:
++            return JSONResponse({"error": "schedule not found"}, status_code=404)
++        except ValueError as exc:
++            return JSONResponse({"error": str(exc)}, status_code=400)
++        await _emit("queue_changed", queue=target)
++        return JSONResponse(saved)
++
+     @app.post("/api/tasks/{task}/reset")
+     async def reset_task(task: str, queue: str | None = None) -> JSONResponse:
+         """Clear the DB ``blocked``/``repo_unavailable``/``ci_red`` overlay.
+@@ -1252,6 +1410,16 @@ def register_operator_api(
+ 
+         return StreamingResponse(gen(), media_type="text/event-stream")
+ 
++    register_schedules_api(
++        app,
++        tasks_root=tasks_root,
++        tasks_repo=tasks_repo,
++        _store=_store,
++        _emit=_emit,
++        _executors=_executors,
++        _resolve_queue=_resolve_queue,
++    )
++
+     # ----- branding -------------------------------------------------------- #
+ 
+     @app.get("/api/info")
+diff --git a/src/nightshift/manager/api_playlists.py b/src/nightshift/manager/api_playlists.py
+index 9099065..c69cee6 100644
+--- a/src/nightshift/manager/api_playlists.py
++++ b/src/nightshift/manager/api_playlists.py
+@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
+ from pydantic import BaseModel, ConfigDict, Field
+ 
+ from nightshift import playlists as playlists_mod
+-from nightshift import repos
++from nightshift import repos, schedules
+ from nightshift.auto_import import (
+     HOST_QUEUE_KEY,
+     auto_import_repos,
+@@ -163,6 +163,11 @@ def register_playlist_api(
+             repo = cfg.get("repo")
+             row = ci_rows.get(repo) if repo and repo in monitored else None
+             entry["ci_state"] = row.get("state") if row else None
++            # Schedules stopped by a failed run, so the page can say so.
++            entry["schedules_failed"] = sum(
++                not s.active and s.paused_reason == schedules.BY_FAILURE
++                for s in schedules.list_schedules(tasks_root, entry["name"])
++            )
+             hold = held.get(entry["name"])
+             if hold and hold["kind"] == TaskHoldKind.CI_RED and row:
+                 hold = {**hold, "detail": row.get("detail"), "url": row.get("url")}
+diff --git a/src/nightshift/manager/api_schedules.py b/src/nightshift/manager/api_schedules.py
+new file mode 100644
+index 0000000..036bd9d
+--- /dev/null
++++ b/src/nightshift/manager/api_schedules.py
+@@ -0,0 +1,291 @@
++"""Schedule endpoints other than save. Creating, editing and converting go
++through the task form's endpoints in :mod:`nightshift.manager.api_operator`."""
++
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Awaitable, Callable
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++
++from fastapi import FastAPI
++from fastapi.responses import JSONResponse
++from pydantic import BaseModel
++
++from nightshift import playlists as playlists_mod
++from nightshift import schedules
++from nightshift.git.executor import ExecutorPool
++from nightshift.git.store import commit_tasks
++from nightshift.lifecycle import AttemptState, TaskHoldKind
++from nightshift.manager.scheduler import UNROUTABLE_REASON_PREFIXES, queue_label
++from nightshift.manager.store import NightshiftStore
++from nightshift.manager.wire import jsonable
++from nightshift.task_files import delete_task
++
++
++class SchedulePreview(BaseModel):
++    schedule: str
++    timezone: str
++
++
++class ScheduleResume(BaseModel):
++    delete_failed_run: bool = False
++
++
++def rule_view(rule: schedules.Rule) -> dict[str, Any]:
++    """A parsed rule as the fields of the form's Repeat control."""
++    if rule.every is not None:
++        minutes = int(rule.every.total_seconds() // 60)
++        for unit, size in (("d", 1440), ("h", 60), ("m", 1)):
++            if minutes % size == 0:
++                return {"mode": "every", "count": minutes // size, "unit": unit}
++    assert rule.at is not None
++    return {
++        "mode": "at",
++        "time": rule.at.strftime("%H:%M"),
++        "days": [schedules.DAYS[i] for i in sorted(rule.days)],
++        "month_day": rule.month_day,
++    }
++
++
++async def run_failed(
++    store: NightshiftStore, queue: str | None, schedule_id: str,
++    run: schedules.OpenRun,
++) -> bool:
++    """Did an attempt leave ``run`` failed, quarantined or blocked? A block the
++    manager set because nothing can run the task yet is waiting, not failure:
++    either its reason says so, or no attempt has finished.
++
++    The store is asked for queue ``""``, its key for main: ``None`` there means
++    every queue, which would mix in same-named schedules."""
++    if run.failed:
++        return True
++    row = await store.get_task_state(queue, run.task) or {}
++    if row.get("state") != TaskHoldKind.BLOCKED:
++        return False
++    if (row.get("blocked_reason") or "").startswith(UNROUTABLE_REASON_PREFIXES):
++        return False
++    attempts = await store.list_attempts(
++        queue=queue or "", schedule=schedule_id, limit=20
++    )
++    return any(
++        a["task"] == run.task
++        and a["state"] not in (AttemptState.RUNNING, AttemptState.LANDING)
++        for a in attempts
++    )
++
++
++def register_schedules_api(
++    app: FastAPI,
++    *,
++    tasks_root: Path,
++    tasks_repo: str,
++    _store: Callable[[], NightshiftStore],
++    _emit: Callable[..., Awaitable[None]],
++    _executors: ExecutorPool,
++    _resolve_queue: Callable[[str | None], str | None],
++) -> None:
++    async def _write(queue: str | None, message: str, job: Callable[[str], Any]) -> Any:
++        """Run ``job(tasks_rel)`` and its commit as one tasks-repo job."""
++        tasks_rel = playlists_mod.tasks_rel(queue)
++
++        def work() -> Any:
++            result = job(tasks_rel)
++            commit_tasks(tasks_root, message, pathspecs=(tasks_rel,))
++            return result
++
++        result = await asyncio.wrap_future(_executors.submit(tasks_repo, work))
++        await _emit("queue_changed", queue=queue)
++        return result
++
++    async def _waiting(queue: str | None, run: schedules.OpenRun) -> str:
++        store = _store()
++        if any(
++            a["task"] == run.task and (a.get("queue") or "main") == queue_label(queue)
++            for a in await store.live_attempts()
++        ):
++            return "running"
++        if run.disabled:
++            return "the run is disabled"
++        row = await store.get_task_state(queue, run.task) or {}
++        if row.get("state") == TaskHoldKind.CI_RED:
++            return "CI is red"
++        if row.get("state") == TaskHoldKind.REPO_UNAVAILABLE:
++            return "the repo is not available"
++        if row.get("state") == TaskHoldKind.BLOCKED:
++            return str(row.get("blocked_reason") or "blocked")
++        if queue_label(queue) in await store.queue_pauses():
++            return "the playlist is paused"
++        return "a worker"
++
++    async def _view(
++        queue: str | None, item: schedules.Schedule,
++        runs: dict[str, schedules.OpenRun],
++    ) -> dict[str, Any]:
++        now = datetime.now(UTC)
++        run = runs.get(item.id)
++        past = await _store().list_attempts(
++            queue=queue or "", schedule=item.id, limit=10
++        )
++        failed = run is not None and await run_failed(_store(), queue, item.id, run)
++        return {
++            "id": item.id,
++            "title": item.title,
++            "schedule": item.rule_text,
++            "timezone": item.timezone,
++            "rule": None if item.error else rule_view(schedules.parse_rule(item.rule_text)),
++            "no_change": item.no_change,
++            "active": item.active,
++            "paused_reason": item.paused_reason,
++            "paused_by": item.paused_by,
++            "error": item.error,
++            "next": [schedules.stamp(s) for s in item.upcoming(now)],
++            "clock_ahead": item.last_slot is not None and item.last_slot > now,
++            "playlist_disabled": playlists_mod.is_disabled(tasks_root, queue),
++            "open_run": None if run is None else {
++                "task": run.task,
++                "failed": failed,
++                "waiting": None if failed else await _waiting(queue, run),
++            },
++            "runs": [
++                jsonable({
++                    "id": a["id"], "task": a["task"], "state": a["state"],
++                    "result_line": a.get("result_line"),
++                    "finished_at": a.get("finished_at"),
++                })
++                for a in past
++            ],
++        }
++
++    def _missing() -> JSONResponse:
++        return JSONResponse({"error": "schedule not found"}, status_code=404)
++
++    @app.get("/api/schedules")
++    async def get_schedules(queue: str | None = None) -> JSONResponse:
++        target = _resolve_queue(queue)
++        tasks_rel = playlists_mod.tasks_rel(target)
++        runs = schedules.open_runs(tasks_root, tasks_rel)
++        return JSONResponse([
++            await _view(target, item, runs)
++            for item in schedules.list_schedules(tasks_root, tasks_rel)
++        ])
++
++    @app.post("/api/schedules/preview")
++    async def preview_schedule(body: SchedulePreview) -> JSONResponse:
++        now = datetime.now(UTC)
++        try:
++            slots = schedules.next_slots(
++                schedules.parse_rule(body.schedule),
++                schedules.parse_timezone(body.timezone), now, now,
++            )
++        except ValueError as exc:
++            return JSONResponse({"error": str(exc)}, status_code=400)
++        return JSONResponse({"next": [schedules.stamp(s) for s in slots]})
++
++    @app.get("/api/schedules/{schedule_id}")
++    async def get_schedule(schedule_id: str, queue: str | None = None) -> JSONResponse:
++        target = _resolve_queue(queue)
++        tasks_rel = playlists_mod.tasks_rel(target)
++        try:
++            item = schedules.read_schedule(tasks_root, tasks_rel, schedule_id)
++            brief = schedules.schedule_brief(tasks_root, tasks_rel, schedule_id)
++        except FileNotFoundError:
++            return _missing()
++        view = await _view(
++            target, item, schedules.open_runs(tasks_root, tasks_rel)
++        )
++        # ``task`` is null because no such task exists; ``disabled`` drives the
++        # form's status control, where it reads Paused.
++        return JSONResponse(
++            {**brief, "task": None, "disabled": not item.active, "timing": view}
++        )
++
++    @app.delete("/api/schedules/{schedule_id}")
++    async def delete_schedule(
++        schedule_id: str, queue: str | None = None
++    ) -> JSONResponse:
++        try:
++            await _write(
++                _resolve_queue(queue), f"nightshift: delete schedule {schedule_id}",
++                lambda rel: schedules.delete_schedule(tasks_root, rel, schedule_id),
++            )
++        except FileNotFoundError:
++            return _missing()
++        return JSONResponse({"deleted": True})
++
++    @app.post("/api/schedules/{schedule_id}/pause")
++    async def pause_schedule(
++        schedule_id: str, queue: str | None = None
++    ) -> JSONResponse:
++        try:
++            await _write(
++                _resolve_queue(queue), f"nightshift: pause schedule {schedule_id}",
++                lambda rel: schedules.pause(tasks_root, rel, schedule_id),
++            )
++        except FileNotFoundError:
++            return _missing()
++        return JSONResponse({"active": False})
++
++    @app.post("/api/schedules/{schedule_id}/resume")
++    async def resume_schedule(
++        schedule_id: str, body: ScheduleResume | None = None,
++        queue: str | None = None,
++    ) -> JSONResponse:
++        target = _resolve_queue(queue)
++        run = schedules.open_runs(
++            tasks_root, playlists_mod.tasks_rel(target)
++        ).get(schedule_id)
++        failed = run is not None and await run_failed(
++            _store(), target, schedule_id, run
++        )
++        remove = bool(body and body.delete_failed_run)
++        if failed and not remove:
++            return JSONResponse(
++                {"error": "its last run is still failed", "failed_run": run.task},
++                status_code=409,
++            )
++
++        def job(tasks_rel: str) -> None:
++            if failed:
++                delete_task(tasks_root, run.task, tasks_rel)
++            schedules.resume(tasks_root, tasks_rel, schedule_id)
++
++        try:
++            await _write(target, f"nightshift: resume schedule {schedule_id}", job)
++        except FileNotFoundError:
++            return _missing()
++        if failed:
++            await _store().clear_task_state(target, run.task, reset_progress=True)
++        return JSONResponse({"active": True})
++
++    @app.post("/api/schedules/{schedule_id}/run")
++    async def run_schedule(
++        schedule_id: str, queue: str | None = None
++    ) -> JSONResponse:
++        now = datetime.now(UTC)
++        try:
++            task = await _write(
++                _resolve_queue(queue), f"nightshift: run schedule {schedule_id} now",
++                lambda rel: schedules.run_now(tasks_root, rel, schedule_id, now),
++            )
++        except FileNotFoundError:
++            return _missing()
++        except ValueError as exc:
++            return JSONResponse({"error": str(exc)}, status_code=409)
++        return JSONResponse({"task": task})
++
++    @app.post("/api/schedules/{schedule_id}/reset-position")
++    async def reset_position(
++        schedule_id: str, queue: str | None = None
++    ) -> JSONResponse:
++        now = datetime.now(UTC)
++        try:
++            await _write(
++                _resolve_queue(queue),
++                f"nightshift: reset schedule position {schedule_id}",
++                lambda rel: schedules.reset_position(tasks_root, rel, schedule_id, now),
++            )
++        except FileNotFoundError:
++            return _missing()
++        return JSONResponse({"reset": True})
+diff --git a/tests/_schedules.py b/tests/_schedules.py
+new file mode 100644
+index 0000000..2d06534
+--- /dev/null
++++ b/tests/_schedules.py
+@@ -0,0 +1,85 @@
++"""Shared helpers for the schedule tests that run through the manager."""
++
++from __future__ import annotations
++
++import subprocess
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++
++from starlette.testclient import TestClient
++
++from nightshift.manager.app import create_app
++from nightshift.manager.store_sqlite import SqliteStore
++
++
++ID = "dependency-audit"
++FORM = {
++    "title": "Dependency audit", "text": "Audit it.",
++    "schedule": "every 1h", "timezone": "UTC",
++}
++
++
++class Clock:
++    """The reconciler's clock, moved by hand."""
++
++    def __init__(self) -> None:
++        self.now = datetime.now(UTC)
++
++    def __call__(self) -> datetime:
++        return self.now
++
++    def forward(self, **delta: float) -> None:
++        self.now += timedelta(**delta)
++
++
++def client_for(
++    workspace: Path, clock: Clock, store: SqliteStore | None = None, **kw: Any
++) -> TestClient:
++    app = create_app(workspace, store=store or SqliteStore(), **kw)
++    app.state.reconciler.clock = clock
++    return TestClient(app)
++
++
++def tick(client: TestClient) -> None:
++    client.portal.call(client.app.state.reconciler.reconcile_once)
++
++
++def queue(client: TestClient) -> list[str]:
++    return [t["task"] for t in client.get("/api/queue?queue=").json()]
++
++
++def view(client: TestClient) -> dict[str, Any]:
++    (only,) = client.get("/api/schedules?queue=").json()
++    return only
++
++
++def add(client: TestClient, **fields: Any) -> None:
++    r = client.post("/api/tasks?queue=", json={**FORM, **fields})
++    assert r.status_code == 200, r.text
++    assert r.json()["kind"] == "schedule"
++
++
++def finish(client: TestClient, status: str = "completed") -> str:
++    """Let a worker take the next task and finish it without a diff."""
++    who = {"worker_id": "w1", "backend": "claude-code"}
++    client.post("/api/worker/checkin", json=who)
++    order = client.post("/api/worker/poll", json=who).json()["work"]
++    assert order is not None
++    r = client.post(
++        f"/api/worker/runs/{order['run_id']}/submit",
++        json={
++            **who, "lease_id": order["lease_id"], "task": order["task"],
++            "queue": "main", "title": order["title"], "status": status,
++            "landable": False, "failure_kind": None if status == "completed" else "worker_error",
++        },
++    )
++    assert r.status_code == 200, r.text
++    return order["task"]
++
++
++def tasks_log(workspace: Path) -> str:
++    return subprocess.run(
++        ["git", "status", "--porcelain"], cwd=workspace / "nightshift-tasks",
++        check=True, capture_output=True, text=True,
++    ).stdout
+diff --git a/tests/test_schedules_api.py b/tests/test_schedules_api.py
+new file mode 100644
+index 0000000..5d7b14c
+--- /dev/null
++++ b/tests/test_schedules_api.py
+@@ -0,0 +1,114 @@
++"""Schedules through the API: saving the task form, converting, running now."""
++
++from __future__ import annotations
++
++import re
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from _schedules import (
++    FORM,
++    ID,
++    Clock,
++    add,
++    client_for,
++    queue,
++    tasks_log,
++    view,
++)
++from _workspace import build_workspace
++from nightshift import schedules
++
++
++def test_run_now_works_while_paused_and_only_once(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client, disabled=True)
++        assert client.post(f"/api/schedules/{ID}/run?queue=").status_code == 200
++        assert client.post(f"/api/schedules/{ID}/run?queue=").status_code == 409
++        assert view(client)["active"] is False
++
++
++def test_the_form_converts_both_ways(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={"tidy": "Tidy up."}), Clock()
++    timing = {"schedule": "daily at 17:00", "timezone": "Pacific/Guam"}
++    with client_for(workspace, clock) as client:
++        r = client.patch("/api/tasks/tidy?queue=", json={"priority": 1, **timing})
++        assert r.json() == {"kind": "schedule", "id": "tidy"}
++        assert queue(client) == []
++        opened = client.get("/api/schedules/tidy?queue=").json()
++        assert opened["body"] == "Tidy up."
++        assert opened["timing"]["rule"] == {
++            "mode": "at", "time": "17:00", "month_day": None,
++            "days": list(schedules.DAYS),
++        }
++        r = client.patch("/api/schedules/tidy?queue=", json={"schedule": None})
++        assert r.json() == {"kind": "task", "id": "tidy"}
++        assert queue(client) == ["tidy"]
++        assert client.get("/api/schedules?queue=").json() == []
++        assert tasks_log(workspace) == ""
++
++
++def test_a_running_task_cannot_be_scheduled(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={"tidy": "Tidy up."}), Clock()
++    who = {"worker_id": "w1", "backend": "claude-code"}
++    with client_for(workspace, clock) as client:
++        client.post("/api/worker/checkin", json=who)
++        assert client.post("/api/worker/poll", json=who).json()["work"]
++        r = client.patch(
++            "/api/tasks/tidy?queue=", json={"schedule": "every 1h", "timezone": "UTC"}
++        )
++        assert r.status_code == 409 and queue(client) == ["tidy"]
++
++
++def test_bad_input_is_a_400_and_writes_nothing(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        for bad in ({"schedule": "sometimes"}, {"timezone": "Mars/Base"}, {"loop": True}):
++            r = client.post("/api/tasks?queue=", json={**FORM, **bad})
++            assert r.status_code == 400, bad
++        assert client.get("/api/schedules?queue=").json() == []
++        r = client.post(
++            "/api/schedules/preview", json={"schedule": "every 1h", "timezone": "UTC"}
++        )
++        assert len(r.json()["next"]) == 3
++
++
++def rule_from_form(rule: dict[str, Any]) -> str:
++    """What the form rebuilds from the fields it was given (schedules.js)."""
++    return f"every {rule['count']}{rule['unit']}"
++
++
++@pytest.mark.parametrize("rule", ["every 1w", "every 24h", "every 60m"])
++def test_saving_only_a_title_keeps_the_position(tmp_path: Path, rule: str) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    path = workspace / f"nightshift-tasks/main/schedules/{ID}.md"
++    with client_for(workspace, clock) as client:
++        add(client, schedule=rule)
++        old = "2026-01-01T00:00:00Z"
++        path.write_text(
++            re.sub(r"(anchor|last_slot): .*", rf"\1: {old}", path.read_text())
++        )
++        timing = client.get(f"/api/schedules/{ID}?queue=").json()["timing"]
++        r = client.patch(f"/api/schedules/{ID}?queue=", json={
++            "title": "New title", "schedule": rule_from_form(timing["rule"]),
++            "timezone": timing["timezone"],
++        })
++        assert r.status_code == 200
++        assert path.read_text().count(old) == 2
++        assert view(client)["title"] == "New title"
++
++
++def test_reset_position_moves_it_to_now(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    path = workspace / f"nightshift-tasks/main/schedules/{ID}.md"
++    with client_for(workspace, clock) as client:
++        add(client)
++        path.write_text(
++            re.sub(r"last_slot: .*", "last_slot: 2099-01-01T00:00:00Z", path.read_text())
++        )
++        assert view(client)["clock_ahead"] is True
++        client.post(f"/api/schedules/{ID}/reset-position?queue=")
++        assert view(client)["clock_ahead"] is False

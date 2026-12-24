@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 date: 2026-12-24
 ---
 
@@ -26,7 +26,7 @@ Goals:
 1. Express both kinds, with an explicit timezone.
 2. Manage schedules inside the playlist they belong to, because the playlist decides the repo and which workers can take the work.
 3. Survive restarts, suspends and clock jumps without lost schedules, duplicate runs or bursts.
-4. Stop spending on a schedule whose run failed until the operator re-activates it.
+4. Stop spending on a schedule whose run failed until that run succeeds or the operator re-activates it.
 5. Use one task form for everything: creating, editing, and turning a task into a schedule or back.
 
 Non-goals:
@@ -99,7 +99,7 @@ Audit dependencies and fix anything with a published advisory.
 | Key | Meaning |
 |---|---|
 | `status` | `active` or `paused` |
-| `paused_reason`, `paused_by` | Why it paused, and the failed run if there was one |
+| `paused_reason`, `paused_by` | `operator` or `run failed`, and the failed run if there was one |
 | `anchor` | Start of the interval grid for periodic rules |
 | `last_slot`, `last_task` | The latest slot handled, and the run it created |
 
@@ -161,7 +161,7 @@ Today a run with no diff is treated as a failure, and a second one quarantines t
 For a scheduled run it is a normal result: the audit found nothing.
 
 With `no_change: success`, such a run is recorded as `NO_CHANGE`, its counter and any hold are cleared, its brief is dropped, and the playlist's failure watch is not armed.
-This applies on the normal submit path and when the manager recovers a run interrupted mid-land.
+A run with nothing to land never enters the landing stage, so this only concerns the normal submit path.
 With `no_change: failure`, for jobs that must always produce a diff, today's handling applies and the schedule pauses.
 
 Errors, failed validation, conflicts and blocks are failures either way.
@@ -172,7 +172,7 @@ The accepted cost is that an agent which wrongly gives up looks successful.
 | Status | Meaning |
 |---|---|
 | `active` | Fires when due |
-| `paused` | Creates nothing until the operator re-activates it |
+| `paused` | Creates nothing until it is re-activated |
 
 **What pauses a schedule**
 
@@ -184,9 +184,19 @@ The accepted cost is that an agent which wrongly gives up looks successful.
 - Waiting: a paused playlist, red CI, an unavailable repo, or no capable worker. The run stays open and the UI says what it is waiting for.
 - Environment failures, which Nightshift already treats as the worker's fault and retries.
 
-A paused schedule stays paused even if its run is later retried and lands; the operator re-activates it.
+**Re-activating by itself**
 
-**Re-activating**
+A schedule paused by a failure becomes `active` again when the run that paused it succeeds.
+Nightshift retries a failed task once by itself, when its playlist is playing and has nothing else ready, so a passing glitch clears without the operator.
+A retry by hand, or a resolved conflict, counts in the same way: what matters is that the run succeeded, not who retried it.
+
+- The change is made in the same commit that removes the finished run's brief.
+- Deleting the failed run is not success. The schedule stays paused.
+- A schedule the operator paused is never re-activated this way. *Keep paused* in the row menu turns a failure pause into the operator's own.
+- If the automatic retry fails too, Nightshift quarantines the task and pauses the whole playlist, as it does for any task.
+
+
+**Re-activating by hand**
 
 - Sets `active` and keeps `last_slot`, so the fast-forward rule applies: one run if any slot was missed, otherwise none.
 - Is refused while the failed run is still in a failed state, because it would pause again at once. The message links to the run and offers to delete it and re-activate in one step.
@@ -226,7 +236,8 @@ The main queue has no default repo, so a schedule there must name one.
 | **Schedule a task** | Open the task and set *Repeat* |
 | **Unschedule** | Open the schedule and set *Repeat* to *Never* |
 | **Delete** | Row menu. Asks first, and says whether a run is still open; that run is left alone |
-| **Pause / Re-activate** | Switch on the row |
+| **Pause / Re-activate** | Button on the row |
+| **Keep paused** | Row menu, on a schedule paused by a failure (§8) |
 | **Run now** | Row menu. Creates a run immediately |
 
 **One form.** There is one task form and no separate "new scheduled task" command.
@@ -271,7 +282,8 @@ A newly added task uses the schedule's id as its name, with a number added if th
 **Limits.** A running task cannot be converted, as it already cannot be edited; nor can a schedule be unscheduled while its run is running.
 A task that a schedule created shows "Created by *Dependency audit*", linked, in place of *Repeat*. Editing it changes that run only.
 
-Each conversion is one tasks-repo executor job and one commit, so a crash leaves either the task or the schedule, never both or neither.
+Each conversion is one tasks-repo executor job and one commit, so history never holds half of one.
+The new file is written before the old one is removed: a crash in between can leave both, never neither.
 
 **Run now** names its run `<id>-run-<time in UTC>`, leaves `last_slot` alone, and is refused while a run is open.
 It works on a paused schedule without re-activating it.
@@ -279,7 +291,7 @@ It works on a paused schedule without re-activating it.
 **Elsewhere**
 
 - Runs carry a "scheduled" badge in Up Next and History, linking to the schedule.
-- The Playlists screen shows a marker on any playlist with a schedule paused by a failure, so it is noticed without opening that playlist.
+- The Playlists screen shows a marker on any playlist with a schedule paused by a failure, so it is noticed without opening that playlist. The main queue is not listed there, so it has no marker; its schedules show the pause on the Scheduled tab.
 - Text says "queued at", never "runs at".
 
 **Clock problems.** The existing clock-skew banner covers a slow or fast manager clock.
@@ -305,17 +317,14 @@ The response names the kind and id of the result.
 
 Changes reach open browsers over the existing event stream.
 
-`POST /api/tasks` must first accept every setting the form shows.
-Today the create form sends `model`, `automerge`, `draft`, `evergreen` and `disabled`, but `TaskCreate` does not declare them and they are dropped; notes are not sent at all.
-A schedule would repeat that loss on every run.
-
 | Component | Responsibility |
 |---|---|
 | `schedules.py` (new) | Rule parsing, slot arithmetic, schedule file I/O; no server dependencies |
-| `manager/api_schedules.py` (new) | The endpoints above |
-| `manager/api_operator.py` | `schedule` on task create and edit; the missing create fields |
+| `manager/api_schedules.py` (new) | The other schedule endpoints |
+| `manager/api_operator.py` | `schedule` on task create and edit; saving a schedule |
 | `manager/reconciler.py` | The firing duty |
 | `transitions.py`, `lifecycle.py` | The no-change policy |
+| `task_files.py` | Re-activation when a finished run's brief is removed |
 | `manager/store.py`, `manager/store_sqlite.py`, one migration | The `attempts.schedule` column |
 | `assets/ui/` | The Scheduled tab, *Repeat* in the task form, and badges |
 
@@ -326,7 +335,7 @@ A schedule would repeat that loss on every run.
 | Decision | Taken | Rejected, and why |
 |---|---|---|
 | Mechanism | A new task per run | One sleeping `evergreen` brief: a bad run quarantines the schedule itself. This departs from the loop-tasks spec, which calls `evergreen` the seed of scheduling |
-| After a failed run | Schedule becomes `paused` until re-activated (operator) | Carrying on at the next slot: repeats the spend every night |
+| After a failed run | Schedule becomes `paused` until the run succeeds or the operator re-activates it (operator) | Carrying on at the next slot: repeats the spend every night |
 | Missed slots | Fast-forward to one run (operator) | Running all: a burst of near-identical paid runs. Running none: a suspended VM would silently skip work |
 | Rule and position | The schedule file | Postgres: position and brief could not be committed together, and it would be lost without a DSN |
 | Run history | Postgres, linked by a column | Listing runs in the schedule file: duplicates attempts and adds commits |
@@ -370,7 +379,5 @@ Everything else can change later without migrating data.
 18. Setting *Repeat* to *Never* leaves exactly one task and no schedule, whether or not a run was open.
 19. Converting a task to a schedule and back preserves its title, brief, notes and settings.
 20. Every setting chosen in the form is present in the created task or schedule, including model and automerge.
-
-## 14. Open questions
-
-1. **Automatic retries.** Nightshift retries a failed task once by itself when its playlist has nothing else ready. This spec pauses the schedule at the first failure and leaves it paused even if that retry succeeds. Should a successful retry re-activate it instead? That is less work after a passing glitch, but it hides that a failure happened.
+21. When the automatic retry of a failed run succeeds, its schedule becomes active again without the operator.
+22. Deleting the failed run, or a success after the operator chose *Keep paused*, leaves the schedule paused.

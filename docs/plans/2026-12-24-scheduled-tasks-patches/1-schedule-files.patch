@@ -1,0 +1,1104 @@
+diff --git a/src/nightshift/schedules.py b/src/nightshift/schedules.py
+new file mode 100644
+index 0000000..9263ee5
+--- /dev/null
++++ b/src/nightshift/schedules.py
+@@ -0,0 +1,581 @@
++"""Schedules: a saved rule plus a task template that creates an ordinary task
++each time it comes due (docs/specs/2026-12-24-scheduled-tasks-spec.md).
++
++A schedule is ``<queue>/schedules/<id>.md`` in the content store, the only
++record of its rule, status and position. This module owns the rule grammar, the
++slot arithmetic and that file; it knows nothing about the manager.
++
++Every function that writes also leaves the write uncommitted. The caller runs
++it and the commit in one tasks-repo executor job, so an edit and a firing can
++never interleave.
++"""
++
++from __future__ import annotations
++
++import calendar
++import re
++from dataclasses import dataclass
++from datetime import UTC, date, datetime, time, timedelta
++from pathlib import Path
++from zoneinfo import ZoneInfo
++
++from nightshift.queue_config import load_order, save_order
++from nightshift.spawn_daily import (
++    is_completed,
++    is_disabled,
++    is_failed,
++    is_quarantined,
++    slugify,
++    split_frontmatter,
++)
++from nightshift.task_files import (
++    delete_task,
++    read_task,
++    render_new_brief,
++    rewrite_brief,
++    set_frontmatter_text,
++)
++
++
++SCHEDULES_DIR = "schedules"
++RUN_KIND = "scheduled"
++ACTIVE = "active"
++PAUSED = "paused"
++MIN_PERIOD = timedelta(minutes=15)
++
++# ``paused_reason`` values. Only a failure pause is lifted by a later success.
++BY_OPERATOR = "operator"
++BY_FAILURE = "run failed"
++
++DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
++_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
++
++# Keys that belong to the schedule and are never copied to a run.
++_SCHEDULE_KEYS = (
++    "schedule", "timezone", "status", "paused_reason", "paused_by",
++    "anchor", "last_slot", "last_task",
++)
++# State a task may carry that must not survive becoming a template.
++_TASK_STATE_KEYS = (
++    "disabled", "failed", "failed_reason", "quarantined", "quarantine_reason",
++    "completed", "kind",
++)
++# Task features a schedule cannot use, with the name the form shows.
++_UNSUPPORTED = {
++    "workflow": "a workflow", "loop": "loop", "split": "split",
++    "autosplit": "autosplit", "evergreen": "evergreen",
++    "attachments": "attachments",
++}
++
++
++# --------------------------------------------------------------------------- #
++# Rules
++# --------------------------------------------------------------------------- #
++
++
++@dataclass(frozen=True)
++class Rule:
++    """A parsed rule: ``every`` set, or ``at`` with ``days`` or ``month_day``."""
++
++    every: timedelta | None = None
++    at: time | None = None
++    days: frozenset[int] = frozenset()
++    month_day: int | None = None
++
++
++def _parse_time(text: str) -> time:
++    match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
++    if not match or int(match[1]) > 23 or int(match[2]) > 59:
++        raise ValueError(f"not a time: {text!r} (use 24-hour HH:MM)")
++    return time(int(match[1]), int(match[2]))
++
++
++def parse_rule(text: str) -> Rule:
++    """Parse a rule, raising ``ValueError`` with an operator-facing message."""
++    clean = " ".join(str(text or "").lower().split())
++    if match := re.fullmatch(r"every (\d+)([mhdw])", clean):
++        try:
++            period = timedelta(**{_UNITS[match[2]]: int(match[1])})
++        except OverflowError as exc:
++            raise ValueError("that interval is too long") from exc
++        if period < MIN_PERIOD:
++            raise ValueError("the shortest interval is 15 minutes")
++        if period > timedelta(days=366):
++            raise ValueError("the longest interval is 366 days")
++        return Rule(every=period)
++    if match := re.fullmatch(r"monthly on (\d{1,2}) at (\S+)", clean):
++        if not 1 <= int(match[1]) <= 31:
++            raise ValueError("the day of the month must be 1 to 31")
++        return Rule(at=_parse_time(match[2]), month_day=int(match[1]))
++    if match := re.fullmatch(r"(\S+) at (\S+)", clean):
++        names = DAYS if match[1] == "daily" else tuple(match[1].split(","))
++        if unknown := [n for n in names if n not in DAYS]:
++            raise ValueError(f"not a weekday: {unknown[0]!r}")
++        return Rule(
++            at=_parse_time(match[2]),
++            days=frozenset(DAYS.index(n) for n in names),
++        )
++    raise ValueError(f"not a schedule: {text!r}")
++
++
++def parse_timezone(name: str) -> ZoneInfo:
++    try:
++        return ZoneInfo(str(name or ""))
++    except (KeyError, ValueError, OSError) as exc:
++        raise ValueError(f"unknown timezone: {name!r}") from exc
++
++
++def _to_utc(day: date, at: time, zone: ZoneInfo) -> datetime:
++    """Local wall-clock time as UTC. A time skipped by daylight saving moves to
++    the first minute after the gap; a repeated one means its first occurrence."""
++    local = datetime.combine(day, at)
++    while True:
++        moment = local.replace(tzinfo=zone, fold=0).astimezone(UTC)
++        if moment.astimezone(zone).replace(tzinfo=None) == local:
++            return moment
++        local += timedelta(minutes=1)
++
++
++def _matches(rule: Rule, day: date) -> bool:
++    if rule.month_day is None:
++        return day.weekday() in rule.days
++    last = calendar.monthrange(day.year, day.month)[1]
++    return day.day == min(rule.month_day, last)
++
++
++def latest_slot(
++    rule: Rule, zone: ZoneInfo, anchor: datetime, now: datetime
++) -> datetime | None:
++    """The most recent slot at or before ``now`` (UTC), or ``None``."""
++    if rule.every is not None:
++        count = (now - anchor) // rule.every
++        return anchor + count * rule.every if count >= 1 else None
++    assert rule.at is not None
++    day = now.astimezone(zone).date()
++    for back in range(63):
++        candidate = day - timedelta(days=back)
++        if _matches(rule, candidate):
++            slot = _to_utc(candidate, rule.at, zone)
++            if slot <= now:
++                return slot
++    return None
++
++
++def next_slots(
++    rule: Rule, zone: ZoneInfo, anchor: datetime, now: datetime, count: int = 3
++) -> list[datetime]:
++    """The next ``count`` slots strictly after ``now`` (UTC)."""
++    if rule.every is not None:
++        first = max((now - anchor) // rule.every + 1, 1)
++        return [anchor + (first + i) * rule.every for i in range(count)]
++    assert rule.at is not None
++    out: list[datetime] = []
++    day = now.astimezone(zone).date()
++    while len(out) < count:
++        if _matches(rule, day):
++            slot = _to_utc(day, rule.at, zone)
++            if slot > now:
++                out.append(slot)
++        day += timedelta(days=1)
++    return out
++
++
++# --------------------------------------------------------------------------- #
++# The schedule file
++# --------------------------------------------------------------------------- #
++
++
++def stamp(moment: datetime) -> str:
++    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _moment(value: object) -> datetime | None:
++    try:
++        parsed = datetime.fromisoformat(str(value))
++    except ValueError:
++        return None
++    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
++
++
++@dataclass(frozen=True)
++class Schedule:
++    id: str
++    title: str
++    rule_text: str
++    timezone: str
++    active: bool
++    paused_reason: str | None
++    paused_by: str | None
++    last_slot: datetime | None
++    last_task: str | None
++    no_change: str
++    anchor: datetime | None
++    # Set when the file cannot be used; such a schedule never fires.
++    error: str | None = None
++
++    def due_slot(self, now: datetime) -> datetime | None:
++        """The one slot to run now, or ``None``. Only the latest slot is ever
++        considered, which is what makes missed slots fast-forward."""
++        if self.error or self.last_slot is None:
++            return None
++        slot = latest_slot(
++            parse_rule(self.rule_text), ZoneInfo(self.timezone),
++            self.anchor or self.last_slot, now,
++        )
++        return slot if slot is not None and slot > self.last_slot else None
++
++    def upcoming(self, now: datetime, count: int = 3) -> list[datetime]:
++        if self.error or self.last_slot is None:
++            return []
++        return next_slots(
++            parse_rule(self.rule_text), ZoneInfo(self.timezone),
++            self.anchor or self.last_slot, now, count,
++        )
++
++
++def _dir(tasks_root: Path, tasks_rel: str) -> Path:
++    return tasks_root / tasks_rel / SCHEDULES_DIR
++
++
++def _path(tasks_root: Path, tasks_rel: str, schedule_id: str) -> Path:
++    base = _dir(tasks_root, tasks_rel).resolve()
++    path = (base / f"{schedule_id}.md").resolve()
++    if path.parent != base or not path.is_file():
++        raise FileNotFoundError(schedule_id)
++    return path
++
++
++def _load(path: Path) -> Schedule:
++    meta = split_frontmatter(path.read_text(errors="replace"))[0]
++
++    def text(key: str) -> str | None:
++        return str(meta[key]) if meta.get(key) not in (None, "") else None
++
++    last_slot = _moment(meta.get("last_slot"))
++    error = None
++    try:
++        parse_rule(text("schedule") or "")
++        parse_timezone(text("timezone") or "")
++        if last_slot is None:
++            raise ValueError("last_slot is missing or unreadable")
++    except ValueError as exc:
++        error = str(exc)
++    return Schedule(
++        id=path.stem,
++        title=text("title") or path.stem,
++        rule_text=text("schedule") or "",
++        timezone=text("timezone") or "",
++        active=meta.get("status") != PAUSED,
++        paused_reason=text("paused_reason"),
++        paused_by=text("paused_by"),
++        last_slot=last_slot,
++        last_task=text("last_task"),
++        no_change=text("no_change") or "success",
++        anchor=_moment(meta.get("anchor")),
++        error=error,
++    )
++
++
++def list_schedules(tasks_root: Path, tasks_rel: str = "main") -> list[Schedule]:
++    return [_load(p) for p in sorted(_dir(tasks_root, tasks_rel).glob("*.md"))]
++
++
++def read_schedule(tasks_root: Path, tasks_rel: str, schedule_id: str) -> Schedule:
++    return _load(_path(tasks_root, tasks_rel, schedule_id))
++
++
++def schedule_brief(tasks_root: Path, tasks_rel: str, schedule_id: str) -> dict:
++    """The template in :func:`read_task`'s shape, so the task form can load it."""
++    _path(tasks_root, tasks_rel, schedule_id)
++    return read_task(
++        tasks_root, schedule_id, f"{tasks_rel}/{SCHEDULES_DIR}", config_rel=tasks_rel
++    )
++
++
++def _write_meta(path: Path, changes: dict[str, object | None]) -> None:
++    path.write_text(set_frontmatter_text(path.read_text(errors="replace"), changes))
++
++
++def _free_name(directory: Path, name: str) -> str:
++    candidate, n = name, 2
++    while (directory / f"{candidate}.md").exists():
++        candidate, n = f"{name}-{n}", n + 1
++    return candidate
++
++
++def check_supported(meta: dict[str, object]) -> None:
++    for key, label in _UNSUPPORTED.items():
++        if meta.get(key):
++            raise ValueError(f"a scheduled task cannot use {label}")
++
++
++def _timing(rule: str, timezone: str, no_change: str, now: datetime) -> dict:
++    """Validated timing keys, with the position set to now so that saving never
++    causes an immediate run."""
++    parse_rule(rule)
++    parse_timezone(timezone)
++    if no_change not in ("success", "failure"):
++        raise ValueError("no_change must be 'success' or 'failure'")
++    return {
++        "schedule": " ".join(rule.lower().split()),
++        "timezone": timezone,
++        "no_change": None if no_change == "success" else no_change,
++        "anchor": stamp(now),
++        "last_slot": stamp(now),
++    }
++
++
++def _status(paused: bool) -> dict[str, object | None]:
++    return {
++        "status": PAUSED if paused else ACTIVE,
++        "paused_reason": BY_OPERATOR if paused else None,
++        "paused_by": None,
++    }
++
++
++# --------------------------------------------------------------------------- #
++# Create, edit, convert, delete
++# --------------------------------------------------------------------------- #
++
++
++def create_schedule(
++    tasks_root: Path, tasks_rel: str, *, title: str, text: str,
++    original: str | None, meta: dict[str, object | None],
++    rule: str, timezone: str, no_change: str, now: datetime,
++) -> str:
++    """Create a schedule from the task form's fields and return its id.
++    ``meta`` holds the ordinary task keys; ``disabled`` in it means paused."""
++    check_supported(meta)
++    changes = {k: v for k, v in meta.items() if k not in _TASK_STATE_KEYS}
++    changes |= _timing(rule, timezone, no_change, now)
++    changes |= _status(bool(meta.get("disabled")))
++    content = rewrite_brief(render_new_brief(title, text, original), changes)
++    directory = _dir(tasks_root, tasks_rel)
++    directory.mkdir(parents=True, exist_ok=True)
++    schedule_id = _free_name(directory, slugify(title.strip()))
++    (directory / f"{schedule_id}.md").write_text(content)
++    return schedule_id
++
++
++def update_schedule(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, *,
++    changes: dict[str, object | None],
++    rule: str, timezone: str, no_change: str, now: datetime,
++) -> None:
++    """Save the form. The position moves only when the timing changed, and the
++    status only when the operator changed it."""
++    path = _path(tasks_root, tasks_rel, schedule_id)
++    current = _load(path)
++    check_supported(changes)
++    edits = {k: v for k, v in changes.items() if k not in _TASK_STATE_KEYS}
++    timing = _timing(rule, timezone, no_change, now)
++    # Compare rules, not their text: the form writes "every 1w" as "every 7d".
++    if (
++        not current.error and timezone == current.timezone
++        and parse_rule(rule) == parse_rule(current.rule_text)
++    ):
++        timing = {"no_change": timing["no_change"]}
++    edits |= timing
++    if "disabled" in changes and bool(changes["disabled"]) == current.active:
++        edits |= _status(bool(changes["disabled"]))
++    path.write_text(rewrite_brief(path.read_text(errors="replace"), edits))
++
++
++def delete_schedule(tasks_root: Path, tasks_rel: str, schedule_id: str) -> None:
++    _path(tasks_root, tasks_rel, schedule_id).unlink()
++
++
++def task_to_schedule(
++    tasks_root: Path, tasks_rel: str, task: str, *,
++    changes: dict[str, object | None],
++    rule: str, timezone: str, no_change: str, now: datetime,
++) -> str:
++    """Turn a queued task into a schedule and return the schedule's id."""
++    source = tasks_root / tasks_rel / f"{task}.md"
++    meta = read_task(tasks_root, task, tasks_rel)["frontmatter_raw"]
++    check_supported({**meta, **changes})
++    if meta.get("schedule"):
++        raise ValueError("this task was created by a schedule")
++    paused = bool(changes.get("disabled", meta.get("disabled")))
++    edits = {k: v for k, v in changes.items() if k not in _TASK_STATE_KEYS}
++    edits |= dict.fromkeys(_TASK_STATE_KEYS)
++    edits |= _timing(rule, timezone, no_change, now) | _status(paused)
++    content = rewrite_brief(source.read_text(errors="replace"), edits)
++    directory = _dir(tasks_root, tasks_rel)
++    directory.mkdir(parents=True, exist_ok=True)
++    schedule_id = _free_name(directory, task)
++    (directory / f"{schedule_id}.md").write_text(content)
++    delete_task(tasks_root, task, tasks_rel)
++    return schedule_id
++
++
++def schedule_to_task(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, *,
++    changes: dict[str, object | None],
++) -> str:
++    """Turn a schedule into one ordinary task and return the task's name. An
++    open run becomes that task, so the work is never queued twice."""
++    path = _path(tasks_root, tasks_rel, schedule_id)
++    directory = tasks_root / tasks_rel
++    run = open_runs(tasks_root, tasks_rel).get(schedule_id)
++    dropped = dict.fromkeys((*_SCHEDULE_KEYS, "no_change", "kind"))
++    if run is not None:
++        edits = {k: v for k, v in changes.items() if k not in _TASK_STATE_KEYS}
++        dest = directory / f"{run.task}.md"
++        dest.write_text(
++            rewrite_brief(dest.read_text(errors="replace"), edits | dropped)
++        )
++        path.unlink()
++        return run.task
++    paused = bool(changes.get("disabled", not _load(path).active))
++    edits = {k: v for k, v in changes.items() if k not in _TASK_STATE_KEYS}
++    edits |= dropped | {"disabled": True if paused else None}
++    name = _free_name(directory, schedule_id)
++    (directory / f"{name}.md").write_text(
++        rewrite_brief(path.read_text(errors="replace"), edits)
++    )
++    save_order(tasks_root, [*load_order(tasks_root, tasks_rel), name], tasks_rel)
++    path.unlink()
++    return name
++
++
++# --------------------------------------------------------------------------- #
++# Runs
++# --------------------------------------------------------------------------- #
++
++
++@dataclass(frozen=True)
++class OpenRun:
++    task: str
++    failed: bool
++    disabled: bool
++
++
++def open_runs(tasks_root: Path, tasks_rel: str = "main") -> dict[str, OpenRun]:
++    """Each schedule's run that is still in the queue, by schedule id."""
++    out: dict[str, OpenRun] = {}
++    for path in sorted((tasks_root / tasks_rel).glob("*.md")):
++        meta = split_frontmatter(path.read_text(errors="replace"))[0]
++        owner = meta.get("schedule")
++        if owner and meta.get("kind") == RUN_KIND and not is_completed(meta):
++            out[str(owner)] = OpenRun(
++                task=path.stem,
++                failed=is_failed(meta) or is_quarantined(meta),
++                disabled=is_disabled(meta),
++            )
++    return out
++
++
++def _slot_name(schedule_id: str, moment: datetime, *, manual: bool = False) -> str:
++    when = moment.astimezone(UTC).strftime("%Y%m%dt%H%Mz")
++    return f"{schedule_id}-run-{when}" if manual else f"{schedule_id}-{when}"
++
++
++def _write_run(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, name: str
++) -> str:
++    text = _path(tasks_root, tasks_rel, schedule_id).read_text(errors="replace")
++    dropped: dict[str, object | None] = dict.fromkeys(_SCHEDULE_KEYS)
++    content = set_frontmatter_text(
++        text, dropped | {"kind": RUN_KIND, "schedule": schedule_id}
++    )
++    directory = tasks_root / tasks_rel
++    name = _free_name(directory, name)
++    (directory / f"{name}.md").write_text(content)
++    order = [t for t in load_order(tasks_root, tasks_rel) if t != name]
++    save_order(tasks_root, [name, *order], tasks_rel)
++    return name
++
++
++def fire(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime
++) -> str | None:
++    """Create the run for a due slot and record the position. Re-checks
++    everything, because the caller decided before this job was scheduled."""
++    try:
++        path = _path(tasks_root, tasks_rel, schedule_id)
++    except FileNotFoundError:
++        return None
++    current = _load(path)
++    slot = current.due_slot(now)
++    if not current.active or slot is None:
++        return None
++    name = _slot_name(schedule_id, slot)
++    run = open_runs(tasks_root, tasks_rel).get(schedule_id)
++    if run is not None and run.task != name:
++        return None
++    if run is None:
++        name = _write_run(tasks_root, tasks_rel, schedule_id, name)
++    # run.task == name: a crash hit between the brief and this record.
++    _write_meta(path, {"last_slot": stamp(slot), "last_task": name})
++    return name
++
++
++def run_now(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime
++) -> str:
++    """Create a run immediately without moving the schedule's position."""
++    path = _path(tasks_root, tasks_rel, schedule_id)
++    if schedule_id in open_runs(tasks_root, tasks_rel):
++        raise ValueError("this schedule already has a run in the playlist")
++    name = _write_run(
++        tasks_root, tasks_rel, schedule_id, _slot_name(schedule_id, now, manual=True)
++    )
++    _write_meta(path, {"last_task": name})
++    return name
++
++
++# --------------------------------------------------------------------------- #
++# Status
++# --------------------------------------------------------------------------- #
++
++
++def pause(tasks_root: Path, tasks_rel: str, schedule_id: str) -> None:
++    """The operator's pause. Also replaces a failure pause, so that a later
++    success no longer lifts it."""
++    _write_meta(_path(tasks_root, tasks_rel, schedule_id), _status(True))
++
++
++def pause_for_failure(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, task: str
++) -> bool:
++    """Pause after ``task`` failed. False if the run has since gone or the
++    schedule is no longer active."""
++    try:
++        path = _path(tasks_root, tasks_rel, schedule_id)
++    except FileNotFoundError:
++        return False
++    if not _load(path).active or not (tasks_root / tasks_rel / f"{task}.md").exists():
++        return False
++    _write_meta(
++        path, {"status": PAUSED, "paused_reason": BY_FAILURE, "paused_by": task}
++    )
++    return True
++
++
++def resume(tasks_root: Path, tasks_rel: str, schedule_id: str) -> None:
++    _write_meta(_path(tasks_root, tasks_rel, schedule_id), _status(False))
++
++
++def resume_after_success(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, task: str
++) -> bool:
++    """Lift a failure pause once the run that caused it has succeeded."""
++    try:
++        path = _path(tasks_root, tasks_rel, schedule_id)
++    except FileNotFoundError:
++        return False
++    current = _load(path)
++    if current.active or current.paused_reason != BY_FAILURE or current.paused_by != task:
++        return False
++    _write_meta(path, _status(False))
++    return True
++
++
++def reset_position(
++    tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime
++) -> None:
++    _write_meta(
++        _path(tasks_root, tasks_rel, schedule_id),
++        {"last_slot": stamp(now), "anchor": stamp(now)},
++    )
+diff --git a/src/nightshift/task_files.py b/src/nightshift/task_files.py
+index 18da973..f5302f0 100644
+--- a/src/nightshift/task_files.py
++++ b/src/nightshift/task_files.py
+@@ -248,6 +248,18 @@ def find_autosplit_tasks(tasks_dir: Path) -> set[str]:
+ TASK_TEMPLATE = asset("templates", "task.md")
+ 
+ 
++def render_new_brief(title: str, text: str, original: str | None = None) -> str:
++    """The content of a new task file, from the template."""
++    title_clean = title.strip()
++    if not title_clean:
++        raise ValueError("title is required")
++    body = join_original(text.strip() or title_clean, original or "")
++    content = TASK_TEMPLATE.read_text().replace(
++        "title: short descriptive title for the PR", f"title: {title_clean}", 1
++    )
++    return content.replace("Task description goes here.", body, 1)
++
++
+ def create_task(
+     tasks_root: Path,
+     title: str,
+@@ -268,9 +280,8 @@ def create_task(
+     Raises ``ValueError`` for an empty title and ``FileExistsError`` if the
+     target name is already taken.
+     """
++    content = render_new_brief(title, text, original)
+     title_clean = title.strip()
+-    if not title_clean:
+-        raise ValueError("title is required")
+ 
+     tasks_dir = tasks_root / tasks_rel
+     tasks_dir.mkdir(parents=True, exist_ok=True)
+@@ -279,12 +290,6 @@ def create_task(
+     if dest.exists():
+         raise FileExistsError(name)
+ 
+-    body = join_original(text.strip() or title_clean, original or "")
+-    template = TASK_TEMPLATE.read_text()
+-    content = template.replace(
+-        "title: short descriptive title for the PR", f"title: {title_clean}", 1
+-    )
+-    content = content.replace("Task description goes here.", body, 1)
+     dest.write_text(content)
+     save_order(tasks_root, [*load_order(tasks_root, tasks_rel), name], tasks_rel)
+     return {"task": name, "title": title_clean}
+@@ -659,6 +664,16 @@ def drop_completed_task(
+     task_file = (tasks_root / tasks_rel).resolve() / f"{task}.md"
+     if not task_file.is_file():
+         return False
++    # A run that succeeds lifts the pause its own failure put on its schedule,
++    # in the same commit as the brief's removal. Deleting a run does not come
++    # through here, so it leaves the schedule paused.
++    from nightshift import schedules
++
++    meta = split_frontmatter(task_file.read_text(errors="replace"))[0]
++    if meta.get("kind") == schedules.RUN_KIND and meta.get("schedule"):
++        schedules.resume_after_success(
++            tasks_root, tasks_rel, str(meta["schedule"]), task
++        )
+     # ``delete_task`` also folds ``<task>.artifacts/`` removal into this commit
+     # (spec §5: artifacts are deleted with the brief on terminal consumption).
+     delete_task(tasks_root, task, tasks_rel)
+@@ -695,6 +710,11 @@ def import_task(tasks_root: Path, src_rel: str, task: str, dest_rel: str) -> dic
+         n += 1
+ 
+     text = src.read_text(errors="replace")
++    if split_frontmatter(text)[0].get("kind") == "scheduled":
++        # The copy is an ordinary task: its schedule stays in the source queue.
++        text = set_frontmatter_text(
++            text, {"kind": None, "schedule": None, "no_change": None}
++        )
+     dest.write_text(text)
+     save_order(tasks_root, [*load_order(tasks_root, dest_rel), name], dest_rel)
+ 
+@@ -702,7 +722,10 @@ def import_task(tasks_root: Path, src_rel: str, task: str, dest_rel: str) -> dic
+     return {"task": name, "title": resolve_title(name, meta)}
+ 
+ 
+-def read_task(tasks_root: Path, task: str, tasks_rel: str = "main") -> dict:
++def read_task(
++    tasks_root: Path, task: str, tasks_rel: str = "main", *,
++    config_rel: str | None = None,
++) -> dict:
+     """Read a single queue brief ``<tasks_root>/<tasks_rel>/<task>.md`` for the
+     detail view.
+ 
+@@ -716,7 +739,8 @@ def read_task(tasks_root: Path, task: str, tasks_rel: str = "main") -> dict:
+ 
+     Guards against path traversal the same way :func:`delete_task` does: ``task``
+     must resolve to a direct child of the queue dir. Raises ``FileNotFoundError``
+-    if there's no such task.
++    if there's no such task. ``config_rel`` names the queue whose config supplies
++    the defaults when the file is not directly in a queue dir (a schedule).
+     """
+     tasks_dir = (tasks_root / tasks_rel).resolve()
+     dest = (tasks_dir / f"{task}.md").resolve()
+@@ -729,7 +753,7 @@ def read_task(tasks_root: Path, task: str, tasks_rel: str = "main") -> dict:
+     body, notes = split_notes(body)
+     # ``tasks_root`` is ``<workspace>/<tasks_repo>`` by construction, so its
+     # parent is the workspace — resolve the layered queue config from both roots.
+-    config = resolve_config(tasks_root.parent, tasks_root, tasks_rel)
++    config = resolve_config(tasks_root.parent, tasks_root, config_rel or tasks_rel)
+     resolved = resolve_frontmatter(meta, config)
+     evergreen = bool(meta.get("evergreen", False)) or task in set(
+         config.get("evergreen_tasks", [])
+@@ -885,6 +909,35 @@ def set_frontmatter_text(text: str, changes: dict[str, object | None]) -> str:
+     return _join_fence(_apply_fence_changes(fence_lines, changes), body_lines)
+ 
+ 
++def rewrite_brief(text: str, changes: dict[str, object | None]) -> str:
++    """Apply frontmatter and content ``changes`` to a brief's text; the pure
++    core of :func:`set_task_meta`, which documents the rules."""
++    if "title" in changes and not str(changes["title"] or "").strip():
++        raise ValueError("title is required")
++    fence_lines, body_lines = _split_fence(text)
++    # ``title`` rides through the same fence-rewrite machinery as the scalars so
++    # an existing ``title:`` line is updated in place rather than duplicated.
++    fence_changes = {k: v for k, v in changes.items() if k not in _EDITABLE_CONTENT_KEYS}
++    if "title" in changes:
++        fence_changes["title"] = str(changes["title"]).strip()
++    new_fence = _apply_fence_changes(fence_lines, fence_changes)
++
++    # Content edits operate on the three body sections independently: the spec
++    # prose, the notes section, and the original-brief tail each replace their
++    # own section, so an edit to one never clobbers the others.
++    brief_and_notes, original = split_original("\n".join(body_lines))
++    brief, notes = split_notes(brief_and_notes)
++    if "body" in changes:
++        brief = str(changes.get("body") or "").strip()
++    if "notes" in changes:
++        notes = str(changes.get("notes") or "").strip()
++    if "original_brief" in changes:
++        original = str(changes.get("original_brief") or "").strip()
++    return _join_fence(
++        new_fence, join_original(join_notes(brief, notes), original).splitlines()
++    )
++
++
+ def set_task_meta(
+     tasks_root: Path,
+     task: str,
+@@ -922,34 +975,7 @@ def set_task_meta(
+     if dest.parent != tasks_dir or not dest.is_file():
+         raise FileNotFoundError(task)
+ 
+-    new_title = changes.get("title") if "title" in changes else None
+-    if new_title is not None and not str(new_title).strip():
+-        raise ValueError("title is required")
+-    meta_changes = {k: v for k, v in changes.items() if k in _EDITABLE_META_KEYS}
+-
+-    fence_lines, body_lines = _split_fence(dest.read_text(errors="replace"))
+-
+-    # ``title`` rides through the same fence-rewrite machinery as the scalars so
+-    # an existing ``title:`` line is updated in place rather than duplicated.
+-    fence_changes: dict[str, object | None] = dict(meta_changes)
+-    if "title" in changes:
+-        fence_changes["title"] = str(new_title).strip()
+-    new_fence = _apply_fence_changes(fence_lines, fence_changes)
+-
+-    # Content edits operate on the three body sections independently: the spec
+-    # prose, the notes section, and the original-brief tail each replace their
+-    # own section, so an edit to one never clobbers the others.
+-    brief_and_notes, original = split_original("\n".join(body_lines))
+-    brief, notes = split_notes(brief_and_notes)
+-    if "body" in changes:
+-        brief = str(changes.get("body") or "").strip()
+-    if "notes" in changes:
+-        notes = str(changes.get("notes") or "").strip()
+-    if "original_brief" in changes:
+-        original = str(changes.get("original_brief") or "").strip()
+-    dest.write_text(_join_fence(
+-        new_fence, join_original(join_notes(brief, notes), original).splitlines()
+-    ))
++    dest.write_text(rewrite_brief(dest.read_text(errors="replace"), changes))
+ 
+     return read_task(tasks_root, task, tasks_rel)
+ 
+@@ -984,6 +1010,11 @@ def list_queue(tasks_root: Path, tasks_rel: str = "main") -> list[dict]:
+             "failed": is_failed(meta),
+             "completed": is_completed(meta),
+             "priority": priorities[p.stem],
++            # The schedule that created this task, for the "scheduled" badge.
++            "schedule": (
++                str(meta.get("schedule") or "") or None
++                if meta.get("kind") == "scheduled" else None
++            ),
+             # Workflow badge (spec §9): the definition + engine-owned cursor.
+             "workflow": str(meta.get("workflow") or "") or None,
+             "workflow_step": str(meta.get("workflow_step") or "") or None,
+diff --git a/tests/test_schedules.py b/tests/test_schedules.py
+new file mode 100644
+index 0000000..945b8f5
+--- /dev/null
++++ b/tests/test_schedules.py
+@@ -0,0 +1,320 @@
++"""Schedule rules, slot arithmetic and the schedule file."""
++
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from zoneinfo import ZoneInfo
++
++import pytest
++
++from nightshift import schedules
++from nightshift.queue_config import load_order
++from nightshift.task_files import (
++    create_task,
++    delete_task,
++    drop_completed_task,
++    import_task,
++    list_queue,
++    read_task,
++    set_task_meta,
++)
++
++
++GUAM = "Pacific/Guam"  # UTC+10, no daylight saving
++NEW_YORK = "America/New_York"
++
++
++def utc(text: str) -> datetime:
++    return datetime.fromisoformat(text).replace(tzinfo=UTC)
++
++
++def upcoming(rule: str, zone: str, now: str, count: int = 3) -> list[str]:
++    slots = schedules.next_slots(
++        schedules.parse_rule(rule), ZoneInfo(zone), utc(now), utc(now), count
++    )
++    return [s.strftime("%Y-%m-%d %H:%M") for s in slots]
++
++
++# ---- rules -------------------------------------------------------------------- #
++
++
++@pytest.mark.parametrize(("rule", "expected"), [
++    ("every 1h", ["2026-12-24 01:30", "2026-12-24 02:30", "2026-12-24 03:30"]),
++    ("every 7d", ["2026-12-31 00:30", "2027-01-07 00:30", "2027-01-14 00:30"]),
++    # 5pm in Guam is 07:00 UTC.
++    ("daily at 17:00", ["2026-12-24 07:00", "2026-12-25 07:00", "2026-12-26 07:00"]),
++    # Friday, Monday and Wednesday midnight in Guam are 14:00 UTC the day before.
++    ("mon,wed,fri at 00:00",
++     ["2026-12-24 14:00", "2026-12-27 14:00", "2026-12-29 14:00"]),
++    ("monthly on 3 at 14:00",
++     ["2027-01-03 04:00", "2027-02-03 04:00", "2027-03-03 04:00"]),
++])
++def test_next_slots_for_each_requested_rule(rule: str, expected: list[str]) -> None:
++    assert upcoming(rule, GUAM, "2026-12-24 00:30") == expected
++
++
++def test_day_31_falls_on_the_last_day_of_a_short_month() -> None:
++    assert upcoming("monthly on 31 at 12:00", "UTC", "2027-01-31 13:00") == [
++        "2027-02-28 12:00", "2027-03-31 12:00", "2027-04-30 12:00",
++    ]
++
++
++def test_a_skipped_local_time_fires_just_after_the_gap() -> None:
++    # 2027-03-14 02:00-03:00 does not exist in New York; 03:00 EDT is 07:00 UTC.
++    assert upcoming("daily at 02:30", NEW_YORK, "2027-03-14 00:00", 2) == [
++        "2027-03-14 07:00", "2027-03-15 06:30",
++    ]
++
++
++def test_a_repeated_local_time_fires_once() -> None:
++    # 2026-11-01 01:30 happens twice in New York; the first is 05:30 UTC.
++    assert upcoming("daily at 01:30", NEW_YORK, "2026-11-01 00:00", 2) == [
++        "2026-11-01 05:30", "2026-11-02 06:30",
++    ]
++
++
++def test_latest_slot_skips_everything_older() -> None:
++    rule, zone = schedules.parse_rule("daily at 17:00"), ZoneInfo(GUAM)
++    latest = schedules.latest_slot(
++        rule, zone, utc("2026-12-01 00:00"), utc("2026-12-24 08:00")
++    )
++    assert latest == utc("2026-12-24 07:00")
++
++
++def test_a_period_stays_on_the_grid_set_by_its_anchor() -> None:
++    rule, zone = schedules.parse_rule("every 6h"), ZoneInfo("UTC")
++    anchor = utc("2026-12-24 01:00")
++    assert schedules.latest_slot(rule, zone, anchor, utc("2026-12-24 06:59")) is None
++    assert schedules.latest_slot(
++        rule, zone, anchor, utc("2026-12-24 20:00")
++    ) == utc("2026-12-24 19:00")
++
++
++@pytest.mark.parametrize("rule", [
++    "", "hourly", "every 5m", "every 0h", "every 999999999999d", "daily at 25:00",
++    "daily at 5pm", "funday at 10:00", "monthly on 32 at 10:00", "* * * * *",
++])
++def test_a_bad_rule_is_refused(rule: str) -> None:
++    with pytest.raises(ValueError):
++        schedules.parse_rule(rule)
++
++
++@pytest.mark.parametrize("name", ["", "Mars/Base", "../etc/passwd"])
++def test_a_bad_timezone_is_refused(name: str) -> None:
++    with pytest.raises(ValueError):
++        schedules.parse_timezone(name)
++
++
++# ---- the file ------------------------------------------------------------------- #
++
++START = utc("2026-12-24 00:00")
++SLOT = utc("2026-12-24 07:00")  # the first 5pm in Guam
++
++
++def make(root: Path, **meta: object) -> str:
++    return schedules.create_schedule(
++        root, "main", title="Dependency audit", text="Audit it.", original=None,
++        meta=meta, rule="daily at 17:00", timezone=GUAM, no_change="success",
++        now=START,
++    )
++
++
++def read(root: Path, schedule_id: str = "dependency-audit") -> schedules.Schedule:
++    return schedules.read_schedule(root, "main", schedule_id)
++
++
++def test_a_new_schedule_is_active_undispatched_and_not_yet_due(tmp_path: Path) -> None:
++    assert make(tmp_path, priority=2, automerge=False) == "dependency-audit"
++    item = read(tmp_path)
++    assert item.active and item.error is None
++    assert item.due_slot(START) is None
++    assert list_queue(tmp_path) == []
++    raw = schedules.schedule_brief(tmp_path, "main", item.id)["frontmatter_raw"]
++    assert (raw["priority"], raw["automerge"]) == (2, False)
++
++
++def test_firing_creates_one_task_at_the_front(tmp_path: Path) -> None:
++    make(tmp_path, priority=2)
++    create_task(tmp_path, "Backlog", "x")
++    name = schedules.fire(tmp_path, "main", "dependency-audit", SLOT)
++    assert name == "dependency-audit-20261224t0700z"
++    assert load_order(tmp_path) == [name, "backlog"]
++    run = read_task(tmp_path, name)
++    assert run["body"] == "Audit it."
++    raw = run["frontmatter_raw"]
++    assert (raw["kind"], raw["schedule"], raw["priority"]) == (
++        "scheduled", "dependency-audit", 2
++    )
++    assert not {"timezone", "status", "anchor", "last_slot"} & set(raw)
++    assert schedules.fire(tmp_path, "main", "dependency-audit", SLOT) is None
++
++
++def test_missed_slots_fast_forward_to_one_run(tmp_path: Path) -> None:
++    make(tmp_path)
++    late = SLOT + timedelta(days=5, hours=1)
++    name = schedules.fire(tmp_path, "main", "dependency-audit", late)
++    assert name == "dependency-audit-20261229t0700z"
++    delete_task(tmp_path, name)
++    assert schedules.fire(tmp_path, "main", "dependency-audit", late) is None
++
++
++def test_an_open_run_blocks_the_next_and_leaves_the_position(tmp_path: Path) -> None:
++    make(tmp_path)
++    schedules.fire(tmp_path, "main", "dependency-audit", SLOT)
++    assert schedules.fire(
++        tmp_path, "main", "dependency-audit", SLOT + timedelta(days=1)
++    ) is None
++    assert read(tmp_path).last_slot == SLOT
++
++
++def test_a_run_written_before_a_crash_is_adopted(tmp_path: Path) -> None:
++    make(tmp_path)
++    path = tmp_path / "main/schedules/dependency-audit.md"
++    before = path.read_text()
++    name = schedules.fire(tmp_path, "main", "dependency-audit", SLOT)
++    path.write_text(before)  # the record was lost
++    assert schedules.fire(tmp_path, "main", "dependency-audit", SLOT) == name
++    assert [t["task"] for t in list_queue(tmp_path)] == [name]
++    assert read(tmp_path).last_slot == SLOT
++
++
++def test_a_clock_set_back_does_not_repeat_a_run(tmp_path: Path) -> None:
++    make(tmp_path)
++    name = schedules.fire(tmp_path, "main", "dependency-audit", SLOT)
++    delete_task(tmp_path, name)
++    assert schedules.fire(
++        tmp_path, "main", "dependency-audit", SLOT - timedelta(hours=2)
++    ) is None
++    assert schedules.fire(tmp_path, "main", "dependency-audit", SLOT) is None
++
++
++def test_an_unreadable_rule_is_reported_and_never_fires(tmp_path: Path) -> None:
++    make(tmp_path)
++    path = tmp_path / "main/schedules/dependency-audit.md"
++    path.write_text(path.read_text().replace("daily at 17:00", "whenever"))
++    item = read(tmp_path)
++    assert item.error == "not a schedule: 'whenever'"
++    assert item.due_slot(SLOT) is None
++
++
++# ---- pausing ---------------------------------------------------------------------- #
++
++
++def fail_a_run(root: Path) -> str:
++    name = schedules.fire(root, "main", "dependency-audit", SLOT)
++    assert name
++    set_task_meta(root, name, {"failed": True})
++    assert schedules.pause_for_failure(root, "main", "dependency-audit", name)
++    return name
++
++
++def quiet_commits(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr("nightshift.task_files.commit_tasks", lambda *a, **k: None)
++
++
++def test_a_later_success_of_the_failed_run_reactivates(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    quiet_commits(monkeypatch)
++    make(tmp_path)
++    name = fail_a_run(tmp_path)
++    assert (read(tmp_path).active, read(tmp_path).paused_by) == (False, name)
++    drop_completed_task(tmp_path, name)
++    assert read(tmp_path).active
++    assert read(tmp_path).paused_by is None
++
++
++def test_deleting_the_failed_run_leaves_it_paused(tmp_path: Path) -> None:
++    make(tmp_path)
++    delete_task(tmp_path, fail_a_run(tmp_path))
++    assert not read(tmp_path).active
++
++
++def test_the_operators_pause_is_never_lifted(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    quiet_commits(monkeypatch)
++    make(tmp_path)
++    name = fail_a_run(tmp_path)
++    schedules.pause(tmp_path, "main", "dependency-audit")
++    drop_completed_task(tmp_path, name)
++    assert not read(tmp_path).active
++
++
++# ---- editing and converting --------------------------------------------------------- #
++
++
++def save(root: Path, now: datetime, rule: str = "daily at 17:00", **changes: object) -> None:
++    schedules.update_schedule(
++        root, "main", "dependency-audit", changes=changes, rule=rule,
++        timezone=GUAM, no_change="success", now=now,
++    )
++
++
++def test_only_a_timing_change_moves_the_position(tmp_path: Path) -> None:
++    make(tmp_path)
++    save(tmp_path, SLOT, title="Renamed", body="New text.")
++    assert read(tmp_path).title == "Renamed"
++    assert read(tmp_path).due_slot(SLOT) == SLOT
++    save(tmp_path, SLOT, rule="daily at 16:00")
++    assert read(tmp_path).due_slot(SLOT) is None
++
++
++def test_task_to_schedule_and_back_keeps_the_brief(tmp_path: Path) -> None:
++    create_task(tmp_path, "Nightly tidy", "Tidy up.", original="tidy pls")
++    set_task_meta(tmp_path, "nightly-tidy", {
++        "priority": 1, "model": "claude-code/claude-opus-5", "automerge": False,
++        "notes": "ask Sam", "failed": True, "failed_reason": "boom",
++    })
++    before = read_task(tmp_path, "nightly-tidy")
++    schedule_id = schedules.task_to_schedule(
++        tmp_path, "main", "nightly-tidy", changes={}, rule="every 1h",
++        timezone=GUAM, no_change="success", now=START,
++    )
++    assert schedule_id == "nightly-tidy"
++    assert list_queue(tmp_path) == [] and load_order(tmp_path) == []
++    assert read(tmp_path, schedule_id).active
++
++    name = schedules.schedule_to_task(tmp_path, "main", schedule_id, changes={})
++    after = read_task(tmp_path, name)
++    assert schedules.list_schedules(tmp_path) == []
++    for key in ("title", "body", "notes", "original_brief"):
++        assert after[key] == before[key]
++    raw = dict(before["frontmatter_raw"])
++    del raw["failed"], raw["failed_reason"]
++    assert after["frontmatter_raw"] == raw
++
++
++def test_disabled_and_paused_carry_across(tmp_path: Path) -> None:
++    make(tmp_path, disabled=True)
++    assert not read(tmp_path).active
++    name = schedules.schedule_to_task(tmp_path, "main", "dependency-audit", changes={})
++    assert read_task(tmp_path, name)["disabled"] is True
++
++
++def test_unscheduling_with_an_open_run_leaves_that_one_task(tmp_path: Path) -> None:
++    make(tmp_path)
++    run = schedules.fire(tmp_path, "main", "dependency-audit", SLOT)
++    name = schedules.schedule_to_task(
++        tmp_path, "main", "dependency-audit", changes={"body": "Edited."}
++    )
++    assert name == run
++    assert [t["task"] for t in list_queue(tmp_path)] == [run]
++    task = read_task(tmp_path, run)
++    assert task["body"] == "Edited."
++    assert not {"schedule", "kind"} & set(task["frontmatter_raw"])
++
++
++@pytest.mark.parametrize("key", ["workflow", "loop", "split", "evergreen"])
++def test_unsupported_features_are_refused(tmp_path: Path, key: str) -> None:
++    with pytest.raises(ValueError, match="cannot use"):
++        make(tmp_path, **{key: True})
++
++
++def test_a_run_copied_to_another_queue_is_an_ordinary_task(tmp_path: Path) -> None:
++    make(tmp_path)
++    run = schedules.fire(tmp_path, "main", "dependency-audit", SLOT)
++    assert run
++    import_task(tmp_path, "main", run, "other")
++    assert schedules.open_runs(tmp_path, "other") == {}

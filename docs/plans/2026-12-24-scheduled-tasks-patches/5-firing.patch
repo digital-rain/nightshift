@@ -1,0 +1,381 @@
+diff --git a/src/nightshift/manager/app.py b/src/nightshift/manager/app.py
+index c4c3cce..ac687ea 100644
+--- a/src/nightshift/manager/app.py
++++ b/src/nightshift/manager/app.py
+@@ -61,7 +61,10 @@ from nightshift.workflows import load_workflows
+ # --------------------------------------------------------------------------- #
+ 
+ 
+-def create_app(workspace: Path, *, store: NightshiftStore | None = None) -> FastAPI:
++def create_app(
++    workspace: Path, *, store: NightshiftStore | None = None,
++    fire_schedules: bool = True,
++) -> FastAPI:
+     workspace = Path(workspace).resolve()
+     cfg: ManagerConfig = load_manager_config(workspace)
+     # The two roots: briefs/queue config live in the content store
+@@ -381,6 +384,7 @@ def create_app(workspace: Path, *, store: NightshiftStore | None = None) -> Fast
+         repo_warnings=app.state.repo_warnings,
+         sync_throttle=sync_throttle,
+         tasks_repo=tasks_repo,
++        fire_schedules=fire_schedules,
+     )
+ 
+     register_worker_api(
+diff --git a/src/nightshift/manager/reconciler.py b/src/nightshift/manager/reconciler.py
+index 38a0d1d..ebe313a 100644
+--- a/src/nightshift/manager/reconciler.py
++++ b/src/nightshift/manager/reconciler.py
+@@ -64,7 +64,7 @@ from pathlib import Path
+ from typing import Any
+ 
+ from nightshift import playlists as playlists_mod
+-from nightshift import repos
++from nightshift import repos, schedules
+ from nightshift.auto_import import (
+     auto_import_repos,
+     imported_brief_text,
+@@ -96,6 +96,7 @@ from nightshift.lifecycle import (
+     TaskHoldKind,
+     Transition,
+ )
++from nightshift.manager.api_schedules import run_failed
+ from nightshift.manager.landing import land_locked
+ from nightshift.manager.registry import Registry
+ from nightshift.manager.scheduler import (
+@@ -200,6 +201,8 @@ class Reconciler:
+         # (brief drops are content-store jobs).
+         sync_throttle: SyncThrottle,
+         tasks_repo: str,
++        fire_schedules: bool = True,
++        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+     ) -> None:
+         self._workspace = workspace
+         self._tasks_root = tasks_root
+@@ -215,6 +218,8 @@ class Reconciler:
+         self._repo_warnings = repo_warnings
+         self._sync_throttle = sync_throttle
+         self._tasks_repo = tasks_repo
++        self._fire_schedules_enabled = fire_schedules
++        self.clock = clock
+         # Per-repo wall-clock of the last gh check (cadences.ci_refresh_seconds).
+         self._ci_checked_at: dict[str, float] = {}
+         self._ci_transient_misses: dict[str, int] = {}
+@@ -260,6 +265,7 @@ class Reconciler:
+         # Before hold set/clear so a brief pulled this tick is reconciled as a
+         # candidate immediately rather than a full poll interval later.
+         await self._run_duty("host queue auto-import", self._auto_import_host_queues)
++        await self._run_duty("schedules", self._fire_schedules)
+         await self._run_duty("hold set/clear", self._reconcile_holds)
+         await self._run_duty("worker liveness", self._mark_workers_offline)
+         await self._run_duty("resolve reaping", self._reap_resolves)
+@@ -947,6 +953,70 @@ class Reconciler:
+                 },
+             )
+ 
++    # ------------------------------------------------------------------ #
++    # Schedules (docs/specs/2026-12-24-scheduled-tasks-spec.md)
++    # ------------------------------------------------------------------ #
++
++    async def _fire_schedules(self) -> None:
++        """Queue a run for each due schedule, and pause a schedule whose open
++        run failed. One broken schedule never stops the others."""
++        if not self._fire_schedules_enabled:
++            return
++        for queue in self._all_queues():
++            if playlists_mod.is_disabled(self._tasks_root, queue):
++                continue
++            tasks_rel = playlists_mod.tasks_rel(queue)
++            items = await asyncio.to_thread(
++                schedules.list_schedules, self._tasks_root, tasks_rel
++            )
++            active = [s for s in items if s.active and not s.error]
++            if not active:
++                continue
++            runs = await asyncio.to_thread(
++                schedules.open_runs, self._tasks_root, tasks_rel
++            )
++            for item in active:
++                try:
++                    await self._advance_schedule(queue, item, runs.get(item.id))
++                except Exception:
++                    _log.warning(
++                        "reconciler: schedule %s/%s failed; continuing",
++                        queue_label(queue), item.id, exc_info=True,
++                    )
++
++    async def _advance_schedule(
++        self, queue: str | None, item: schedules.Schedule,
++        run: schedules.OpenRun | None,
++    ) -> None:
++        tasks_rel = playlists_mod.tasks_rel(queue)
++        now = self.clock()
++        if run is not None and await run_failed(
++            self._store(), queue, item.id, run
++        ):
++            change = partial(
++                schedules.pause_for_failure,
++                self._tasks_root, tasks_rel, item.id, run.task,
++            )
++            message = f"nightshift: pause schedule {item.id} (run failed)"
++        elif item.due_slot(now) is not None:
++            # With a run still open this only completes a record a crash cut
++            # short; otherwise fire() leaves the position where it is.
++            change = partial(
++                schedules.fire, self._tasks_root, tasks_rel, item.id, now
++            )
++            message = f"nightshift: queue scheduled run of {item.id}"
++        else:
++            return
++
++        def job() -> object:
++            result = change()
++            if result:
++                commit_tasks(self._tasks_root, message, pathspecs=(tasks_rel,))
++            return result
++
++        if await asyncio.wrap_future(self._executors.submit(self._tasks_repo, job)):
++            await self._emit("queue_changed", queue=queue)
++
+     async def _commit_store(self, message: str) -> None:
+         """Commit content-store churn as a tasks-repo executor job, mirroring
+         the operator API's ``_commit`` (the tasks repo is a repo like any
+diff --git a/src/nightshift/run_local.py b/src/nightshift/run_local.py
+index 8c53d66..145c7cf 100644
+--- a/src/nightshift/run_local.py
++++ b/src/nightshift/run_local.py
+@@ -189,7 +189,9 @@ def _start_manager(workspace: Path, port: int) -> tuple[uvicorn.Server, threadin
+         # run_local invocation must not attach to a real manager's database.
+         store = SqliteStore()
+         asyncio.run(store.init())
+-        app = create_app(workspace, store=store)
++        # Schedules belong to the long-running manager; a one-shot drain of the
++        # same content store must not queue their runs.
++        app = create_app(workspace, store=store, fire_schedules=False)
+     finally:
+         if saved is None:
+             os.environ.pop("NIGHTSHIFT_MANAGER_PORT", None)
+diff --git a/tests/test_schedules_manager.py b/tests/test_schedules_manager.py
+new file mode 100644
+index 0000000..444651e
+--- /dev/null
++++ b/tests/test_schedules_manager.py
+@@ -0,0 +1,218 @@
++"""Schedules through the reconciler: firing, pausing and re-activating."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from functools import partial
++from pathlib import Path
++
++from _schedules import (
++    FORM,
++    ID,
++    Clock,
++    add,
++    client_for,
++    finish,
++    queue,
++    tasks_log,
++    tick,
++    view,
++)
++from _workspace import build_workspace
++from nightshift import schedules
++from nightshift.manager.store_sqlite import SqliteStore
++
++
++def test_a_due_schedule_queues_one_committed_run(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={"backlog": "x"}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client)
++        tick(client)
++        assert queue(client) == ["backlog"]
++        clock.forward(minutes=61)
++        tick(client)
++        tick(client)
++        run, backlog = queue(client)
++        assert run.startswith(f"{ID}-") and backlog == "backlog"
++        assert client.get("/api/queue?queue=").json()[0]["schedule"] == ID
++        assert tasks_log(workspace) == ""
++
++
++def test_five_slots_missed_while_paused_give_one_run(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client)
++        client.post(f"/api/schedules/{ID}/pause?queue=")
++        clock.forward(hours=5, minutes=1)
++        tick(client)
++        assert queue(client) == []
++        client.post(f"/api/schedules/{ID}/resume?queue=")
++        tick(client)
++        assert len(queue(client)) == 1
++
++
++def test_five_slots_missed_while_stopped_give_one_run(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client)
++    clock.forward(hours=5, minutes=1)
++    with client_for(workspace, clock) as client:  # a new, empty store
++        assert len(queue(client)) == 1
++        tick(client)
++        assert len(queue(client)) == 1
++
++
++def test_a_run_that_changes_nothing_succeeds_every_time(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client)
++        for _ in range(3):
++            clock.forward(hours=1, minutes=1)
++            tick(client)
++            finish(client)
++            assert queue(client) == []
++        item = view(client)
++        assert item["active"] is True
++        assert [r["state"] for r in item["runs"]] == ["no_change"] * 3
++
++
++def test_no_change_can_be_a_failure(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client, no_change="failure")
++        clock.forward(minutes=61)
++        tick(client)
++        finish(client)
++        tick(client)
++        assert view(client)["paused_reason"] == schedules.BY_FAILURE
++
++
++def test_a_failed_run_pauses_and_its_retry_reactivates(tmp_path: Path) -> None:
++    workspace, clock, store = build_workspace(tmp_path, tasks={}), Clock(), SqliteStore()
++    with client_for(workspace, clock, store) as client:
++        add(client)
++        clock.forward(minutes=61)
++        tick(client)
++        task = finish(client, status="error")
++        tick(client)
++        item = view(client)
++        assert (item["active"], item["paused_by"]) == (False, task)
++        assert item["open_run"] == {"task": task, "failed": True, "waiting": None}
++
++        refused = client.post(f"/api/schedules/{ID}/resume?queue=")
++        assert (refused.status_code, refused.json()["failed_run"]) == (409, task)
++
++        asyncio.run(store.clear_task_backoff(None, task))
++        assert finish(client) == task  # Nightshift's automatic retry
++        assert view(client)["active"] is True
++
++
++def test_reactivating_can_delete_the_failed_run(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client)
++        clock.forward(minutes=61)
++        tick(client)
++        finish(client, status="error")
++        tick(client)
++        r = client.post(
++            f"/api/schedules/{ID}/resume?queue=", json={"delete_failed_run": True}
++        )
++        assert r.status_code == 200
++        assert view(client)["active"] is True and queue(client) == []
++
++
++def test_waiting_for_a_worker_does_not_pause(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client, model="nobody/has-this")
++        client.post(
++            "/api/worker/checkin",
++            json={"worker_id": "w1", "backend": "claude-code", "models": ["a/b"]},
++        )
++        clock.forward(minutes=61)
++        for _ in range(3):
++            tick(client)
++        item = view(client)
++        assert item["active"] is True
++        assert item["open_run"]["failed"] is False
++        assert "nobody/has-this" in item["open_run"]["waiting"]
++
++
++def test_a_disabled_playlist_queues_nothing(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        client.post("/api/playlists", json={"name": "side"})
++        config = workspace / "nightshift-tasks/side/config.json"
++        config.write_text(json.dumps({"repo": "longitude", "disabled": True}))
++        client.post("/api/tasks?queue=side", json=FORM)
++        clock.forward(minutes=61)
++        tick(client)
++        assert client.get("/api/queue?queue=side").json() == []
++
++
++def test_run_local_does_not_fire_schedules(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock, fire_schedules=False) as client:
++        add(client)
++        clock.forward(minutes=61)
++        tick(client)
++        assert queue(client) == []
++
++
++def test_deleting_a_schedule_keeps_its_open_run(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        add(client)
++        clock.forward(minutes=61)
++        tick(client)
++        assert client.delete(f"/api/schedules/{ID}?queue=").status_code == 200
++        assert len(queue(client)) == 1
++
++
++def test_same_named_schedules_in_two_queues_stay_apart(tmp_path: Path) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    with client_for(workspace, clock) as client:
++        client.post("/api/playlists", json={"name": "side"})
++        (workspace / "nightshift-tasks/side/config.json").write_text(
++            json.dumps({"repo": "longitude"})
++        )
++        add(client)
++        client.post("/api/tasks?queue=side", json=FORM)
++        client.post(f"/api/schedules/{ID}/run?queue=")
++        finish(client, status="error")
++        tick(client)
++        assert len(view(client)["runs"]) == 1
++        (side,) = client.get("/api/schedules?queue=side").json()
++        assert side["active"] is True and side["runs"] == []
++        # The other direction: main must not read the playlist's runs.
++        store = client.app.state.store
++        client.portal.call(partial(
++            store.create_attempt, "side-run", task="side-task", queue="side",
++            worker_id="w1", backend="claude-code", model="auto", base_ref=None,
++            ttl_seconds=60, schedule=ID,
++        ))
++        assert len(view(client)["runs"]) == 1
++
++
++def test_the_playlists_page_counts_schedules_stopped_by_a_failure(
++    tmp_path: Path,
++) -> None:
++    workspace, clock = build_workspace(tmp_path, tasks={}), Clock()
++    root = workspace / "nightshift-tasks"
++    with client_for(workspace, clock) as client:
++        client.post("/api/playlists", json={"name": "side"})
++        (root / "side/config.json").write_text(json.dumps({"repo": "longitude"}))
++        client.post("/api/tasks?queue=side", json=FORM)
++        task = client.post(f"/api/schedules/{ID}/run?queue=side").json()["task"]
++
++        def stopped() -> int:
++            rows = client.get("/api/playlists").json()
++            return next(r["schedules_failed"] for r in rows if r["name"] == "side")
++
++        assert stopped() == 0
++        schedules.pause_for_failure(root, "side", ID, task)
++        assert stopped() == 1
++        client.post(f"/api/schedules/{ID}/pause?queue=side")  # Keep paused
++        assert stopped() == 0

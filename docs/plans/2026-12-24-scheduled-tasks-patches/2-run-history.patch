@@ -1,0 +1,162 @@
+diff --git a/src/nightshift/assets/migrations/20261224000001_nightshift_attempt_schedule.sql b/src/nightshift/assets/migrations/20261224000001_nightshift_attempt_schedule.sql
+new file mode 100644
+index 0000000..40638ef
+--- /dev/null
++++ b/src/nightshift/assets/migrations/20261224000001_nightshift_attempt_schedule.sql
+@@ -0,0 +1,10 @@
++-- migrate:up
++
++-- The id of the schedule that created this run's task, so a schedule can list
++-- its past runs. NULL for every ordinary task and every pre-existing row.
++ALTER TABLE nightshift.attempts
++    ADD COLUMN IF NOT EXISTS schedule text;
++
++-- migrate:down
++
++ALTER TABLE nightshift.attempts DROP COLUMN IF EXISTS schedule;
+diff --git a/src/nightshift/manager/api_worker.py b/src/nightshift/manager/api_worker.py
+index e5411d8..e81bd50 100644
+--- a/src/nightshift/manager/api_worker.py
++++ b/src/nightshift/manager/api_worker.py
+@@ -449,6 +449,7 @@ def register_worker_api(
+             enhanced=bool(order.get("enhanced", False)),
+             workflow=wf_persisted,
+             kind=d_meta.get("kind") or None,
++            schedule=d_meta.get("schedule") or None,
+         )
+         if attempt is None:
+             return None
+diff --git a/src/nightshift/manager/store.py b/src/nightshift/manager/store.py
+index ba469f1..907ee8e 100644
+--- a/src/nightshift/manager/store.py
++++ b/src/nightshift/manager/store.py
+@@ -239,6 +239,7 @@ class NightshiftStore(Protocol):
+         enhanced: bool = False,
+         workflow: dict[str, Any] | None = None,
+         kind: str | None = None,
++        schedule: str | None = None,
+     ) -> dict[str, Any] | None: ...
+     async def get_attempt(self, attempt_id: str) -> dict[str, Any] | None: ...
+     async def update_attempt(self, attempt_id: str, **fields: Any) -> None: ...
+@@ -250,6 +251,7 @@ class NightshiftStore(Protocol):
+         queue: str | None = None,
+         worker_id: str | None = None,
+         since: str | None = None,
++        schedule: str | None = None,
+     ) -> list[dict[str, Any]]: ...
+     async def heartbeat_attempt(self, attempt_id: str, ttl_seconds: float) -> None: ...
+     async def started_tasks(self, queue: str | None) -> set[str]: ...
+@@ -528,6 +530,7 @@ class SqlStoreBase:
+         enhanced: bool = False,
+         workflow: dict[str, Any] | None = None,
+         kind: str | None = None,
++        schedule: str | None = None,
+     ) -> dict[str, Any] | None:
+         # The ON CONFLICT predicate must match the partial unique index
+         # (attempts_live_task_uniq) in migration 20260731000004 *verbatim*
+@@ -540,10 +543,11 @@ class SqlStoreBase:
+                 INSERT INTO nightshift.attempts
+                     (id, task, queue, worker_id, backend, model, repo,
+                      required_mcps, validate_cmd, state, title, body, notes,
+-                     enhanced, base_ref, workflow, kind, started_at, acquired_at,
++                     enhanced, base_ref, workflow, kind, schedule, started_at,
++                     acquired_at,
+                      heartbeat_at, deadline_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11,
+-                        $12, $13, $14, $15, $17::jsonb, $18, now(), now(), now(),
++                        $12, $13, $14, $15, $17::jsonb, $18, $19, now(), now(), now(),
+                         CASE WHEN $10 IN ({_ATTEMPT_LIVE_SQL})
+                              THEN now() + ($16 || ' seconds')::interval END)
+                 ON CONFLICT (queue, task) WHERE state IN ({_ATTEMPT_LIVE_SQL})
+@@ -554,7 +558,7 @@ class SqlStoreBase:
+                 json.dumps(required_mcps or []), validate_cmd, state, title, body,
+                 notes, enhanced, base_ref, str(int(ttl_seconds)),
+                 json.dumps(workflow) if workflow is not None else None,
+-                kind,
++                kind, schedule,
+             )
+         return _attempt_row(row) if row else None
+ 
+@@ -590,6 +594,7 @@ class SqlStoreBase:
+         queue: str | None = None,
+         worker_id: str | None = None,
+         since: str | None = None,
++        schedule: str | None = None,
+     ) -> list[dict[str, Any]]:
+         clauses: list[str] = []
+         values: list[Any] = []
+@@ -606,6 +611,9 @@ class SqlStoreBase:
+             # SQLite seam re-serializes datetimes to the same ISO format.
+             values.append(_parse_since(since))
+             clauses.append(f"started_at >= ${len(values)}")
++        if schedule is not None:
++            values.append(schedule)
++            clauses.append(f"schedule = ${len(values)}")
+         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+         values.append(limit)
+         async with self._connection() as conn:
+diff --git a/src/nightshift/manager/store_sqlite.py b/src/nightshift/manager/store_sqlite.py
+index 9dc4abe..634d3e8 100644
+--- a/src/nightshift/manager/store_sqlite.py
++++ b/src/nightshift/manager/store_sqlite.py
+@@ -191,7 +191,8 @@ CREATE TABLE nightshift.attempts (
+     head_sha       text,
+     workflow       text,
+     kind           text,
+-    billing        text
++    billing        text,
++    schedule       text
+ );
+ 
+ CREATE UNIQUE INDEX nightshift.attempts_live_task_uniq
+diff --git a/src/nightshift/manager/views.py b/src/nightshift/manager/views.py
+index ebc2fd7..15c9f32 100644
+--- a/src/nightshift/manager/views.py
++++ b/src/nightshift/manager/views.py
+@@ -48,6 +48,8 @@ RUN_VIEW_KEYS = (
+     # pre-existing row. Feeds the History badge and the Stats CI-resolution
+     # category.
+     "kind",
++    # The id of the schedule that created the task; NULL for ordinary tasks.
++    "schedule",
+ )
+ 
+ # The exact pre-Phase-8 lease-row key set and order (the retired store's acquire_lease
+diff --git a/tests/test_nightshift_manager.py b/tests/test_nightshift_manager.py
+index e33ddcd..c51db9c 100644
+--- a/tests/test_nightshift_manager.py
++++ b/tests/test_nightshift_manager.py
+@@ -2297,7 +2297,7 @@ RUN_WIRE_KEYS = [
+     "cost_usd", "billing", "failure_kind", "failure_reason", "validate_cmd",
+     "worktree",
+     "title", "body", "started_at", "finished_at", "enhanced", "rating", "notes",
+-    "workflow", "timings", "kind",
++    "workflow", "timings", "kind", "schedule",
+ ]
+ 
+ # The exact pre-Phase-8 lease-row wire keys.
+diff --git a/tests/test_nightshift_store.py b/tests/test_nightshift_store.py
+index 48f6861..b771557 100644
+--- a/tests/test_nightshift_store.py
++++ b/tests/test_nightshift_store.py
+@@ -111,6 +111,20 @@ def test_create_attempt_records_required_mcps() -> None:
+     assert attempt["required_mcps"] == ["slack", "github"]
+ 
+ 
++def test_attempts_can_be_listed_by_schedule() -> None:
++    store = SqliteStore()
++    for run_id, task, schedule in (
++        ("r1", "audit-1", "audit"), ("r2", "audit-2", "audit"), ("r3", "other", None),
++    ):
++        _run(store.create_attempt(
++            run_id, task=task, queue=None, worker_id="w1",
++            backend="claude-code", model="auto", base_ref=None, ttl_seconds=60,
++            schedule=schedule,
++        ))
++    found = _run(store.list_attempts(schedule="audit"))
++    assert {a["id"] for a in found} == {"r1", "r2"}
++
++
+ def test_create_attempt_workflow_column_roundtrips() -> None:
+     store = SqliteStore()
+     wf = {
