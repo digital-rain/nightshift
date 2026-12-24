@@ -2297,7 +2297,7 @@ RUN_WIRE_KEYS = [
     "cost_usd", "billing", "failure_kind", "failure_reason", "validate_cmd",
     "worktree",
     "title", "body", "started_at", "finished_at", "enhanced", "rating", "notes",
-    "workflow", "timings", "kind",
+    "workflow", "timings", "kind", "schedule",
 ]
 
 # The exact pre-Phase-8 lease-row wire keys.

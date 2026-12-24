@@ -458,6 +458,7 @@ class SubmitPolicy:
     evergreen: bool = False               # brief survives a land (never dropped)
     auto_resolve: bool = False            # cfg.auto_resolve
     pr_mode: bool = False                 # effective landing mode is PR
+    no_change_ok: bool = False            # a run that changes nothing succeeded
     # Workflow step context (None on non-workflow submits). When set,
     # ``on_submit`` delegates to ``on_workflow_step``.
     workflow_step: WorkflowStepPolicy | None = None

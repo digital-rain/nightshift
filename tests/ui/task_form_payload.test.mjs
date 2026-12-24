@@ -16,6 +16,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const read = (p) => readFileSync(resolve(here, "../../src/nightshift", p), "utf8");
 const src = read("assets/ui/app.js");
 const api = read("manager/api_operator.py");
+const schedulesSrc = read("assets/ui/schedules.js");
 
 const start = src.indexOf("async function saveDetail(");
 const end = src.indexOf("// ----- full-area detail pane");
@@ -29,7 +30,7 @@ function modelFields(name) {
 const sent = [];
 const factory = new Function(
   "sendJSON", "queueParam", "docsToPayload", "loadQueue", "closeDetailScreen", "loadBlocked", "state",
-  `${src.slice(start, end)}\n return { saveDetail, createDetail };`,
+  `${schedulesSrc}\n${src.slice(start, end)}\n return { saveDetail, createDetail };`,
 );
 const { saveDetail, createDetail } = factory(
   async (url, method, payload) => { sent.push(payload); return { ok: true, data: { task: "t" } }; },
@@ -58,5 +59,38 @@ for (const [i, model] of ["TaskCreate", "TaskUpdate"].entries()) {
   for (const key of settings) assert.deepEqual(payload[key], draft[key], `${model}: ${key}`);
   for (const key of Object.keys(payload)) assert.ok(fields.has(key), `${model} ignores ${key}`);
 }
+
+// ---- Repeat decides whether a task or a schedule is saved -------------------
+
+const plain = { ...draft, workflow: "", loop: false, split: false, evergreen: false };
+const at = (over) => ({
+  mode: "at", count: 1, unit: "d", time: "17:00", days: ["wed", "mon"],
+  month_day: null, timezone: "Pacific/Guam", no_change: "success", ...over,
+});
+for (const [repeat, rule] of [
+  [at({ mode: "every", count: 6, unit: "h" }), "every 6h"],
+  [at({}), "mon,wed at 17:00"],
+  [at({ days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }), "daily at 17:00"],
+  [at({ month_day: 3, time: "14:00" }), "monthly on 3 at 14:00"],
+]) {
+  sent.length = 0;
+  await createDetail({ ...plain, repeat }, null);
+  assert.equal(sent[0].schedule, rule);
+  assert.equal(sent[0].timezone, "Pacific/Guam");
+  for (const key of Object.keys(sent[0])) assert.ok(modelFields("TaskCreate").has(key), key);
+}
+
+const never = { ...plain, repeat: at({ mode: "never" }) };
+sent.length = 0;
+await saveDetail({ task: "t", frontmatter_raw: {} }, never, null);
+assert.ok(!("schedule" in sent[0]), "an ordinary save must not mention a schedule");
+await saveDetail({ task: null, frontmatter_raw: {} }, never, null, "t");
+assert.equal(sent[1].schedule, null, "Never on a schedule turns it into a task");
+
+sent.length = 0;
+const err = {};
+assert.equal(await createDetail({ ...plain, loop: true, repeat: at({}) }, err), false);
+assert.equal(err.textContent, "Repeat can't be combined with Loop");
+assert.equal(sent.length, 0);
 
 console.log("task_form_payload: ok");

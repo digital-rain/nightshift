@@ -413,8 +413,31 @@ def _no_change_transition(
     ref: AttemptRef, outcome: Outcome, policy: SubmitPolicy
 ) -> Transition:
     """Completed but nothing landed and main didn't advance: record success
-    with no commit; the run still counts toward the quarantine counter."""
+    with no commit; the run still counts toward the quarantine counter, unless
+    ``policy.no_change_ok`` says that finding nothing to do is a success."""
     result_line = outcome.result_line or "no changes"
+    if policy.no_change_ok:
+        return Transition(
+            ref=ref,
+            fields=dict(result_line=result_line, **_base_run_fields(outcome)),
+            state=AttemptState.NO_CHANGE,
+            effects=TaskEffects(
+                clear_hold=True,
+                progress=Progress.RESET,
+                drop_brief=not policy.evergreen,
+            ),
+            events=(
+                TransitionEvent(
+                    "task_result", run_id=ref.id, queue=ref.queue, task=ref.task,
+                    payload={"status": "completed", "result_line": result_line},
+                ),
+                TransitionEvent("queue_changed", queue=ref.queue),
+            ),
+            response={
+                "landed": False, "status": "completed",
+                "no_changes": True, "quarantined": False,
+            },
+        )
     quarantined, frontmatter, events, pause, watch, backoff = _failure_ladder(
         ref, policy,
         quarantine_detail="no changes produced",

@@ -189,7 +189,9 @@ def _start_manager(workspace: Path, port: int) -> tuple[uvicorn.Server, threadin
         # run_local invocation must not attach to a real manager's database.
         store = SqliteStore()
         asyncio.run(store.init())
-        app = create_app(workspace, store=store)
+        # Schedules belong to the long-running manager; a one-shot drain of the
+        # same content store must not queue their runs.
+        app = create_app(workspace, store=store, fire_schedules=False)
     finally:
         if saved is None:
             os.environ.pop("NIGHTSHIFT_MANAGER_PORT", None)

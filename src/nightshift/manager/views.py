@@ -48,6 +48,8 @@ RUN_VIEW_KEYS = (
     # pre-existing row. Feeds the History badge and the Stats CI-resolution
     # category.
     "kind",
+    # The id of the schedule that created the task; NULL for ordinary tasks.
+    "schedule",
 )
 
 # The exact pre-Phase-8 lease-row key set and order (the retired store's acquire_lease

@@ -167,6 +167,14 @@ In the operator UI (`:8800`): add a task to a queue, and the worker will pick it
 
 > The full recipe list is `just --list`; the day-to-day ones are `manager`, `worker`, `worker-headless`, `restart`, `migrate` / `rollback`, `init`, and `validate`.
 
+### 8. Repeat a task
+
+Set *Repeat* in the task form to run a task on an interval or at set times.
+It then appears under *Scheduled* on that playlist's Up Next screen, and each time it is due it queues an ordinary task there.
+
+If a run fails, the schedule pauses until that run succeeds or you re-activate it.
+If runs were missed, one run catches up.
+
 ## Add a second worker
 
 The point of a second worker is to run more tasks in parallel, or to compare backends/models head-to-head on the same queue. The manager treats each worker as independent and routes by the capabilities each one advertises.

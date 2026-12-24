@@ -1,5 +1,5 @@
 ---
-status: draft
+status: validating
 date: 2026-12-24
 ---
 

@@ -255,6 +255,15 @@ body {
    itself from its own chrome, not only from the Playlists screen. */
 .queue-play.paused { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
 .queue-play.paused:hover { color: var(--accent); border-color: var(--accent); }
+.queue-tabs { align-self: flex-start; margin: 0 0 12px; }
+.repeat-control { margin-top: 10px; }
+.schedule-row { cursor: pointer; }
+.schedule-main { flex: 1; min-width: 0; }
+.schedule-detail { color: var(--text-dim); font-size: 12px; }
+.badge.schedule-attention { color: var(--warn); border-color: var(--warn); }
+button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px; }
+.link-btn { background: none; border: none; padding: 0; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
+.repeat-control input[type="number"] { width: 64px; }
 .queue-upnext { margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }
 /* The UP NEXT header's toggles (hide-disabled, sort) ride together at the right
    end of the title row. */

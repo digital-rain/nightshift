@@ -90,7 +90,7 @@ function harness(queue, { hideDisabled = false, selected = [] } = {}) {
   const factory = new Function(
     "$", "state", "EYE_ICON", "EYE_OFF_ICON", "closeRowMenu", "autoImportBadge",
     "activePlaylistRow", "upNextItems", "syncQueuePlayButton", "queueItemRow",
-    "renderPauseBanner", "renderQueue",
+    "renderPauseBanner", "renderQueue", "renderQueueTabs",
     `${visibleSrc}
      ${renderSrc}
      ${toggleSrc}
@@ -109,6 +109,7 @@ function harness(queue, { hideDisabled = false, selected = [] } = {}) {
     (item) => ({ task: item.task }),
     () => {},
     () => { renders.push(true); api.renderQueueNow(); },
+    () => {},
   );
   return { els, state, api, renders };
 }

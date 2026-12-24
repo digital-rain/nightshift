@@ -699,6 +699,19 @@ def test_nothing_to_land_records_no_changes_and_counts_as_failure() -> None:
     }
 
 
+def test_nothing_to_land_is_a_success_when_the_policy_allows_it() -> None:
+    out = _outcome(RunStatus.COMPLETED, landable=False)
+    policy = SubmitPolicy(
+        no_change_ok=True, attempts_without_progress=5, was_retry=True, watch_armed=True
+    )
+    t = on_land_result(REF, out, _no_change(), policy)
+    assert t.state is AttemptState.NO_CHANGE
+    assert t.effects.progress is Progress.RESET
+    assert t.effects.clear_hold and t.effects.drop_brief
+    assert t.effects.frontmatter == ()
+    assert t.effects.watch_armed is None and t.effects.pause_queue is None
+
+
 def test_nothing_to_land_keeps_the_workers_result_line() -> None:
     out = _outcome(
         RunStatus.COMPLETED, landable=False,

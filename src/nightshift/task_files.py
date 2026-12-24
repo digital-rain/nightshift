@@ -248,6 +248,18 @@ def find_autosplit_tasks(tasks_dir: Path) -> set[str]:
 TASK_TEMPLATE = asset("templates", "task.md")
 
 
+def render_new_brief(title: str, text: str, original: str | None = None) -> str:
+    """The content of a new task file, from the template."""
+    title_clean = title.strip()
+    if not title_clean:
+        raise ValueError("title is required")
+    body = join_original(text.strip() or title_clean, original or "")
+    content = TASK_TEMPLATE.read_text().replace(
+        "title: short descriptive title for the PR", f"title: {title_clean}", 1
+    )
+    return content.replace("Task description goes here.", body, 1)
+
+
 def create_task(
     tasks_root: Path,
     title: str,
@@ -268,9 +280,8 @@ def create_task(
     Raises ``ValueError`` for an empty title and ``FileExistsError`` if the
     target name is already taken.
     """
+    content = render_new_brief(title, text, original)
     title_clean = title.strip()
-    if not title_clean:
-        raise ValueError("title is required")
 
     tasks_dir = tasks_root / tasks_rel
     tasks_dir.mkdir(parents=True, exist_ok=True)
@@ -279,12 +290,6 @@ def create_task(
     if dest.exists():
         raise FileExistsError(name)
 
-    body = join_original(text.strip() or title_clean, original or "")
-    template = TASK_TEMPLATE.read_text()
-    content = template.replace(
-        "title: short descriptive title for the PR", f"title: {title_clean}", 1
-    )
-    content = content.replace("Task description goes here.", body, 1)
     dest.write_text(content)
     save_order(tasks_root, [*load_order(tasks_root, tasks_rel), name], tasks_rel)
     return {"task": name, "title": title_clean}
@@ -659,6 +664,16 @@ def drop_completed_task(
     task_file = (tasks_root / tasks_rel).resolve() / f"{task}.md"
     if not task_file.is_file():
         return False
+    # A run that succeeds lifts the pause its own failure put on its schedule,
+    # in the same commit as the brief's removal. Deleting a run does not come
+    # through here, so it leaves the schedule paused.
+    from nightshift import schedules
+
+    meta = split_frontmatter(task_file.read_text(errors="replace"))[0]
+    if meta.get("kind") == schedules.RUN_KIND and meta.get("schedule"):
+        schedules.resume_after_success(
+            tasks_root, tasks_rel, str(meta["schedule"]), task
+        )
     # ``delete_task`` also folds ``<task>.artifacts/`` removal into this commit
     # (spec §5: artifacts are deleted with the brief on terminal consumption).
     delete_task(tasks_root, task, tasks_rel)
@@ -695,6 +710,11 @@ def import_task(tasks_root: Path, src_rel: str, task: str, dest_rel: str) -> dic
         n += 1
 
     text = src.read_text(errors="replace")
+    if split_frontmatter(text)[0].get("kind") == "scheduled":
+        # The copy is an ordinary task: its schedule stays in the source queue.
+        text = set_frontmatter_text(
+            text, {"kind": None, "schedule": None, "no_change": None}
+        )
     dest.write_text(text)
     save_order(tasks_root, [*load_order(tasks_root, dest_rel), name], dest_rel)
 
@@ -702,7 +722,10 @@ def import_task(tasks_root: Path, src_rel: str, task: str, dest_rel: str) -> dic
     return {"task": name, "title": resolve_title(name, meta)}
 
 
-def read_task(tasks_root: Path, task: str, tasks_rel: str = "main") -> dict:
+def read_task(
+    tasks_root: Path, task: str, tasks_rel: str = "main", *,
+    config_rel: str | None = None,
+) -> dict:
     """Read a single queue brief ``<tasks_root>/<tasks_rel>/<task>.md`` for the
     detail view.
 
@@ -716,7 +739,8 @@ def read_task(tasks_root: Path, task: str, tasks_rel: str = "main") -> dict:
 
     Guards against path traversal the same way :func:`delete_task` does: ``task``
     must resolve to a direct child of the queue dir. Raises ``FileNotFoundError``
-    if there's no such task.
+    if there's no such task. ``config_rel`` names the queue whose config supplies
+    the defaults when the file is not directly in a queue dir (a schedule).
     """
     tasks_dir = (tasks_root / tasks_rel).resolve()
     dest = (tasks_dir / f"{task}.md").resolve()
@@ -729,7 +753,7 @@ def read_task(tasks_root: Path, task: str, tasks_rel: str = "main") -> dict:
     body, notes = split_notes(body)
     # ``tasks_root`` is ``<workspace>/<tasks_repo>`` by construction, so its
     # parent is the workspace — resolve the layered queue config from both roots.
-    config = resolve_config(tasks_root.parent, tasks_root, tasks_rel)
+    config = resolve_config(tasks_root.parent, tasks_root, config_rel or tasks_rel)
     resolved = resolve_frontmatter(meta, config)
     evergreen = bool(meta.get("evergreen", False)) or task in set(
         config.get("evergreen_tasks", [])
@@ -885,6 +909,35 @@ def set_frontmatter_text(text: str, changes: dict[str, object | None]) -> str:
     return _join_fence(_apply_fence_changes(fence_lines, changes), body_lines)
 
 
+def rewrite_brief(text: str, changes: dict[str, object | None]) -> str:
+    """Apply frontmatter and content ``changes`` to a brief's text; the pure
+    core of :func:`set_task_meta`, which documents the rules."""
+    if "title" in changes and not str(changes["title"] or "").strip():
+        raise ValueError("title is required")
+    fence_lines, body_lines = _split_fence(text)
+    # ``title`` rides through the same fence-rewrite machinery as the scalars so
+    # an existing ``title:`` line is updated in place rather than duplicated.
+    fence_changes = {k: v for k, v in changes.items() if k not in _EDITABLE_CONTENT_KEYS}
+    if "title" in changes:
+        fence_changes["title"] = str(changes["title"]).strip()
+    new_fence = _apply_fence_changes(fence_lines, fence_changes)
+
+    # Content edits operate on the three body sections independently: the spec
+    # prose, the notes section, and the original-brief tail each replace their
+    # own section, so an edit to one never clobbers the others.
+    brief_and_notes, original = split_original("\n".join(body_lines))
+    brief, notes = split_notes(brief_and_notes)
+    if "body" in changes:
+        brief = str(changes.get("body") or "").strip()
+    if "notes" in changes:
+        notes = str(changes.get("notes") or "").strip()
+    if "original_brief" in changes:
+        original = str(changes.get("original_brief") or "").strip()
+    return _join_fence(
+        new_fence, join_original(join_notes(brief, notes), original).splitlines()
+    )
+
+
 def set_task_meta(
     tasks_root: Path,
     task: str,
@@ -922,34 +975,7 @@ def set_task_meta(
     if dest.parent != tasks_dir or not dest.is_file():
         raise FileNotFoundError(task)
 
-    new_title = changes.get("title") if "title" in changes else None
-    if new_title is not None and not str(new_title).strip():
-        raise ValueError("title is required")
-    meta_changes = {k: v for k, v in changes.items() if k in _EDITABLE_META_KEYS}
-
-    fence_lines, body_lines = _split_fence(dest.read_text(errors="replace"))
-
-    # ``title`` rides through the same fence-rewrite machinery as the scalars so
-    # an existing ``title:`` line is updated in place rather than duplicated.
-    fence_changes: dict[str, object | None] = dict(meta_changes)
-    if "title" in changes:
-        fence_changes["title"] = str(new_title).strip()
-    new_fence = _apply_fence_changes(fence_lines, fence_changes)
-
-    # Content edits operate on the three body sections independently: the spec
-    # prose, the notes section, and the original-brief tail each replace their
-    # own section, so an edit to one never clobbers the others.
-    brief_and_notes, original = split_original("\n".join(body_lines))
-    brief, notes = split_notes(brief_and_notes)
-    if "body" in changes:
-        brief = str(changes.get("body") or "").strip()
-    if "notes" in changes:
-        notes = str(changes.get("notes") or "").strip()
-    if "original_brief" in changes:
-        original = str(changes.get("original_brief") or "").strip()
-    dest.write_text(_join_fence(
-        new_fence, join_original(join_notes(brief, notes), original).splitlines()
-    ))
+    dest.write_text(rewrite_brief(dest.read_text(errors="replace"), changes))
 
     return read_task(tasks_root, task, tasks_rel)
 
@@ -984,6 +1010,11 @@ def list_queue(tasks_root: Path, tasks_rel: str = "main") -> list[dict]:
             "failed": is_failed(meta),
             "completed": is_completed(meta),
             "priority": priorities[p.stem],
+            # The schedule that created this task, for the "scheduled" badge.
+            "schedule": (
+                str(meta.get("schedule") or "") or None
+                if meta.get("kind") == "scheduled" else None
+            ),
             # Workflow badge (spec §9): the definition + engine-owned cursor.
             "workflow": str(meta.get("workflow") or "") or None,
             "workflow_step": str(meta.get("workflow_step") or "") or None,

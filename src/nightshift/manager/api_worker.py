@@ -106,6 +106,7 @@ from nightshift.manager.work_orders import (
 )
 from nightshift.model_id import provider_of
 from nightshift.queue_config import ci_monitoring_enabled
+from nightshift.schedules import RUN_KIND
 from nightshift.spawn_daily import (
     is_failed,
     load_queue_config,
@@ -449,6 +450,7 @@ def register_worker_api(
             enhanced=bool(order.get("enhanced", False)),
             workflow=wf_persisted,
             kind=d_meta.get("kind") or None,
+            schedule=d_meta.get("schedule") or None,
         )
         if attempt is None:
             return None
@@ -858,6 +860,9 @@ def register_worker_api(
             evergreen=evergreen,
             auto_resolve=cfg.auto_resolve,
             pr_mode=effective_mode is LandingMode.PR,
+            no_change_ok=(
+                meta.get("kind") == RUN_KIND and meta.get("no_change") != "failure"
+            ),
             workflow_step=workflow_step_policy,
         )
         ref = AttemptRef(id=run_id, queue=queue, task=body.task)

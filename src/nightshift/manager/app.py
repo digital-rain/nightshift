@@ -61,7 +61,10 @@ from nightshift.workflows import load_workflows
 # --------------------------------------------------------------------------- #
 
 
-def create_app(workspace: Path, *, store: NightshiftStore | None = None) -> FastAPI:
+def create_app(
+    workspace: Path, *, store: NightshiftStore | None = None,
+    fire_schedules: bool = True,
+) -> FastAPI:
     workspace = Path(workspace).resolve()
     cfg: ManagerConfig = load_manager_config(workspace)
     # The two roots: briefs/queue config live in the content store
@@ -381,6 +384,7 @@ def create_app(workspace: Path, *, store: NightshiftStore | None = None) -> Fast
         repo_warnings=app.state.repo_warnings,
         sync_throttle=sync_throttle,
         tasks_repo=tasks_repo,
+        fire_schedules=fire_schedules,
     )
 
     register_worker_api(

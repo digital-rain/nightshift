@@ -80,6 +80,9 @@ const state = {
   selectedTasks: new Set(), // multi-selection: every selected task id (shift-click extends it)
   detailScreenTask: null, // task open in the full-area editable detail pane (view "detail")
   detailHistory: null,   // { run, rec } when the detail pane shows a read-only history task
+  schedules: [],         // the focused queue's schedules (/api/schedules)
+  queueTab: "next",      // Up Next screen: "next" (tasks) or "scheduled"
+  detailSchedule: null,  // schedule id open in the detail pane
   detailCreate: false,   // true when the detail pane is creating a new task (no file yet)
   createBrief: null,     // cached brief-shaped defaults (model options + flags) for create
   detailReturn: "now",   // view to return to when the detail pane's back is pressed
@@ -754,6 +757,7 @@ async function loadQueue() {
   } catch { state.playPriorities = []; }
   // Blocked-task state is needed to display correct status for dispatched tasks.
   await loadBlocked();
+  await loadSchedules();
   renderPlayFilter();
   // When the main queue is active it *is* the library, so keep that row's count
   // in step with the queue we just loaded.
@@ -2243,6 +2247,7 @@ function renderQueueNow() {
   // track, not disabled) so the two queue counts always agree.
   const pending = upNextItems().length;
   $("queue-count").textContent = pending ? `(${pending})` : "";
+  renderQueueTabs(pending);
   // Reflect the active sort mode on the header toggle.
   const sortBtn = $("queue-sort");
   if (sortBtn) {
@@ -2441,6 +2446,15 @@ function queueItemRow(item) {
       badge.textContent = item.workflow;
     }
     badge.title = `Workflow: ${item.workflow}`;
+    li.append(badge);
+  }
+  if (item.schedule) {
+    const badge = document.createElement("button");
+    badge.type = "button";
+    badge.className = "badge scheduled";
+    badge.textContent = "scheduled";
+    badge.title = `Open the schedule: ${item.schedule}`;
+    badge.addEventListener("click", (e) => { e.stopPropagation(); openScheduleDetail(item.schedule); });
     li.append(badge);
   }
   // No "disabled" badge here: the status display carries that state (see
@@ -3564,6 +3578,13 @@ function historyRow(run, task) {
     ktag.title = "Auto-spawned to resolve a failing CI run on main";
     title.append(ktag);
   }
+  if (task.schedule) {
+    const stag = document.createElement("span");
+    stag.className = "hrow-tag";
+    stag.textContent = "scheduled";
+    stag.title = `Created by the schedule ${task.schedule}`;
+    title.append(stag);
+  }
   const meta = document.createElement("div");
   meta.className = "hrow-meta";
   const badge = task.status === "error" ? failureBadge(task.failure_kind) : null;
@@ -4160,6 +4181,14 @@ function playlistRow(pl) {
   }
   li.append(main);
 
+  if (pl.schedules_failed > 0) {
+    const badge = document.createElement("span");
+    badge.className = "badge schedule-attention";
+    badge.textContent = `schedule paused \u00b7 ${pl.schedules_failed}`;
+    badge.title = "A scheduled run failed. Open this playlist's Scheduled tab.";
+    main.append(badge);
+  }
+
   // Paused queues carry a persistent pause icon just left of the "+", so the
   // Playlists screen shows at a glance which queues are held. Clicking it (or
   // "Play" in the row menu) resumes and the icon goes away.
@@ -4599,10 +4628,12 @@ function settingsControls(brief, draft, rerender, locked, creating) {
   // while a Workflow is selected (mutually exclusive, spec §4); Split and
   // Evergreen compose with workflows.
   const attrSeg = labeledSegment("Attributes", "Task attributes", locked, rerender, [
-    ["Evergreen", () => !!draft.evergreen, (on) => { draft.evergreen = on; }],
+    ["Evergreen", () => !!draft.evergreen, (on) => { draft.evergreen = on; },
+      () => isRepeating(draft)],
     ["Loop", () => !!draft.loop, (on) => { if (!draft.workflow) draft.loop = on; },
-      () => !!draft.workflow],
-    ["Split", () => !!draft.split, (on) => { draft.split = on; }],
+      () => !!draft.workflow || isRepeating(draft)],
+    ["Split", () => !!draft.split, (on) => { draft.split = on; },
+      () => isRepeating(draft)],
   ]);
 
   // PR — independent toggles: Draft, Auto-merge
@@ -4623,7 +4654,7 @@ function settingsControls(brief, draft, rerender, locked, creating) {
   // the brief before the file is written); the Workflow selection applies on
   // both create and edit, so the segment is shown in both flavours.
   row.append(enhanceSegment(draft, rerender, locked, creating));
-  wrap.append(row);
+  wrap.append(row, repeatControl(brief, draft, rerender, locked));
 
   if (draft.loop) {
     wrap.append(loopSettings(draft, rerender, locked));
@@ -4639,6 +4670,13 @@ function settingsControls(brief, draft, rerender, locked, creating) {
 }
 
 function statusOptions(draft) {
+  // A schedule is only ever active or paused; `disabled` carries the choice so
+  // that it survives turning Repeat on or off.
+  if (isRepeating(draft)) {
+    return [["Active", false], ["Paused", true]].map(([label, paused]) => [
+      label, () => !!draft.disabled === paused, () => { draft.disabled = paused; },
+    ]);
+  }
   // "Ready" means no hold of any kind — neither a frontmatter flag nor the
   // manager's blocked overlay. "Blocked" is manager-owned (a DB hold): it can
   // only be *shown* selected, never set by hand, so its setter is a no-op.
@@ -4720,7 +4758,7 @@ function enhanceSegment(draft, rerender, locked, creating) {
     ...(creating ? [["Enhance", "enhance", false]] : []),
     // Loop and Workflow are mutually exclusive (spec §4): the Loop toggle
     // disables the Workflow option here, and choosing Workflow clears Loop.
-    ["Workflow", "workflow", loopOn],
+    ["Workflow", "workflow", loopOn || isRepeating(draft)],
   ];
   for (const [text, val, disabledExtra] of options) {
     const b = document.createElement("button");
@@ -4994,6 +5032,9 @@ function draftFromBrief(brief) {
     // Split (decomposition) mode: worker writes subtask briefs instead of
     // implementing the spec directly.
     split: !!(brief.frontmatter && brief.frontmatter.split),
+    // The Repeat control (schedules.js). A schedule's brief carries `timing`.
+    repeat: repeatFromTiming(brief.timing),
+    hasAttachments: !!raw.attachments,
     // Task documents (spec §6): a normalised list of `{path, range?, as?, steps?}`
     // objects derived from `docs:` frontmatter, so the UI edits chips and the
     // draft round-trips through PATCH. Missing / string form parses in
@@ -5401,11 +5442,12 @@ function taskDetailContent(brief, draft, opts = {}) {
   // A create pane has no file yet (brief.task is null): it never locks, has no
   // run history or log, and its Save creates the task instead of patching it.
   const creating = !!opts.creating;
+  const scheduleId = opts.scheduleId || null;
   const task = brief.task;
-  const locked = !creating && runningHere() && task === state.player.now_playing;
+  const locked = !creating && !scheduleId && runningHere() && task === state.player.now_playing;
   const frag = document.createDocumentFragment();
 
-  const found = creating ? null : latestRecordFor(task);
+  const found = creating || scheduleId ? null : latestRecordFor(task);
   const rec = found ? found.rec : null;
   const run = found ? found.run : null;
   const isNow = locked;
@@ -5427,7 +5469,9 @@ function taskDetailContent(brief, draft, opts = {}) {
 
   // The new-task pane leads with a "new task" line in place of the File/Status
   // grid (there is no file path or run status yet).
-  if (creating) {
+  if (scheduleId) {
+    frag.append(scheduleHead(brief.timing));
+  } else if (creating) {
     frag.append(metaGrid([["File", "new task"], ["Status", "Not yet created"]]));
   } else {
     const enhanced = !!(brief.frontmatter_raw && brief.frontmatter_raw.enhanced);
@@ -5550,13 +5594,13 @@ function taskDetailContent(brief, draft, opts = {}) {
   // (see `renderDetailScreen`) and caches it on `state.detailDocumentsSummary`.
   // Positioned directly above NOTES; collapsed by default.
   frag.append(documentsPanel(brief, draft, {
-    creating,
+    creating: creating || !!scheduleId,
     locked,
-    summary: creating ? null : state.detailDocumentsSummary,
+    summary: creating || scheduleId ? null : state.detailDocumentsSummary,
     rerender: async () => {
       // A mutation from within the panel (delete attachment, re-pin) needs a
       // fresh summary from the server before repainting.
-      if (!creating) {
+      if (!creating && !scheduleId) {
         state.detailDocumentsSummary = await loadDocumentsSummary(task);
       }
       rerender();
@@ -5588,7 +5632,7 @@ function taskDetailContent(brief, draft, opts = {}) {
   // ARTIFACTS — read-only viewer of the workflow's committed documents (spec §9),
   // shown only for a workflow task with a definition selected. Lazily fetched
   // when the expando is opened; each artifact is a rendered-markdown sub-panel.
-  if (!creating && draft.workflow) {
+  if (!creating && !scheduleId && draft.workflow) {
     frag.append(artifactsPanel(task));
   }
 
@@ -5622,7 +5666,7 @@ function taskDetailContent(brief, draft, opts = {}) {
   saveBtn.textContent = creating ? "Create" : "Save";
   saveBtn.disabled = locked;
   saveBtn.addEventListener("click", async () => {
-    if (!creating) { saveDetail(brief, draft, err); return; }
+    if (!creating) { saveDetail(brief, draft, err, scheduleId); return; }
     // Creating with enhancement runs a server-side model call; hold the
     // button in a busy state so the wait is visible and double-submits are
     // impossible. On failure the draft (and pane) survive for a retry.
@@ -5641,6 +5685,10 @@ function taskDetailContent(brief, draft, opts = {}) {
     delBtn.textContent = "Delete";
     delBtn.disabled = locked;
     delBtn.addEventListener("click", async () => {
+      if (scheduleId) {
+        if (await deleteSchedule(brief.timing)) closeDetailScreen();
+        return;
+      }
       const where = state.activePlaylist || "the main queue";
       if (!confirm(`Remove "${task}.md" from ${where}? This deletes the file from this queue.`)) return;
       if (locked) { alert("The running task can't be removed — stop it first."); return; }
@@ -5664,7 +5712,7 @@ function taskDetailContent(brief, draft, opts = {}) {
 // Persist the buffered detail-pane edits, then leave the pane back to Now. The
 // payload only sends the model as a raw pin ("default" clears it); the backend
 // guards against editing a running task's spec.
-async function saveDetail(brief, draft, errEl) {
+async function saveDetail(brief, draft, errEl, scheduleId = null) {
   const payload = {
     title: draft.title.trim(),
     body: draft.body,
@@ -5700,12 +5748,23 @@ async function saveDetail(brief, draft, errEl) {
   // Reference documents (`docs:`) are always sent so a chip removal actually
   // clears the frontmatter list; the server treats `[]` as "drop the key".
   payload.docs = docsToPayload(draft.docs || []);
+  // Repeat decides what is saved: a rule makes (or keeps) this a schedule, and
+  // Never on a schedule turns it back into a task.
+  const conflict = isRepeating(draft) ? repeatConflict(draft) : null;
+  if (conflict) {
+    if (errEl) { errEl.textContent = `Repeat can't be combined with ${conflict}`; errEl.hidden = false; }
+    return;
+  }
+  if (isRepeating(draft)) Object.assign(payload, repeatPayload(draft));
+  else if (scheduleId) payload.schedule = null;
   if (!payload.title) {
     if (errEl) { errEl.textContent = "title is required"; errEl.hidden = false; }
     return;
   }
-  const { ok, data } = await sendJSON(
-    `/api/tasks/${encodeURIComponent(brief.task)}${queueParam()}`, "PATCH", payload);
+  const url = scheduleId
+    ? scheduleURL(scheduleId)
+    : `/api/tasks/${encodeURIComponent(brief.task)}${queueParam()}`;
+  const { ok, data } = await sendJSON(url, "PATCH", payload);
   if (!ok) {
     if (errEl) { errEl.textContent = (data && data.error) || "could not save task"; errEl.hidden = false; }
     return;
@@ -5714,7 +5773,7 @@ async function saveDetail(brief, draft, errEl) {
   // blocked overlay is a manager-owned DB hold, not a task flag. When the
   // operator moved the STATUS control off Blocked (e.g. to Ready), clear the
   // hold so the task is dispatchable again.
-  if (draft.blockedInitial && !draft.blocked) {
+  if (draft.blockedInitial && !draft.blocked && !isRepeating(draft)) {
     const rel = await sendJSON(
       `/api/tasks/${encodeURIComponent(brief.task)}/reset${queueParam()}`, "POST");
     if (!rel.ok) {
@@ -5771,6 +5830,14 @@ async function createDetail(draft, errEl) {
   // Reference documents (`docs:`) travel on create so the first dispatch's pin
   // resolution has something to walk (spec §6).
   if (draft.docs && draft.docs.length) payload.docs = docsToPayload(draft.docs);
+  if (isRepeating(draft)) {
+    const conflict = repeatConflict(draft);
+    if (conflict) {
+      if (errEl) { errEl.textContent = `Repeat can't be combined with ${conflict}`; errEl.hidden = false; }
+      return false;
+    }
+    Object.assign(payload, repeatPayload(draft));
+  }
   const { ok, data } = await sendJSON(`/api/tasks${queueParam()}`, "POST", payload);
   if (!ok) {
     if (errEl) { errEl.textContent = (data && data.error) || "could not create task"; errEl.hidden = false; }
@@ -5808,6 +5875,7 @@ async function createDetail(draft, errEl) {
 function openDetailScreen(task) {
   if (!task) return;
   state.detailScreenTask = task;
+  state.detailSchedule = null;
   state.detailHistory = null;
   state.detailCreate = false;
   state.detailDraft = null;  // seeded once the brief loads in renderDetailScreen
@@ -5859,6 +5927,7 @@ function openHistoryDetail(run, rec) {
 // specific destination — e.g. Resolve/Run-now jumping to Now — can set it).
 function clearDetailState() {
   state.detailScreenTask = null;
+  state.detailSchedule = null;
   state.detailHistory = null;
   state.detailCreate = false;
   state.createBrief = null;
@@ -5876,6 +5945,7 @@ function closeDetailScreen() {
 function renderDetailScreen() {
   if (state.detailHistory) { renderHistoryDetail(); return; }
   if (state.detailCreate) { renderCreateScreen(); return; }
+  if (state.detailSchedule) { renderScheduleDetail(); return; }
   const task = state.detailScreenTask;
   const body = $("detail-screen-body");
   if (!task || !body) return;
@@ -7545,6 +7615,8 @@ function wire() {
       });
     }
   }
+  $("queue-tab-next").addEventListener("click", () => setQueueTab("next"));
+  $("queue-tab-scheduled").addEventListener("click", () => setQueueTab("scheduled"));
   // Queue Add dropdown: New task / Add from playlist.
   $("btn-add-menu").addEventListener("click", (e) => { e.stopPropagation(); toggleAddMenu(); });
   for (const item of document.querySelectorAll("#add-menu .add-menu-item")) {

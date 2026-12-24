@@ -191,7 +191,8 @@ CREATE TABLE nightshift.attempts (
     head_sha       text,
     workflow       text,
     kind           text,
-    billing        text
+    billing        text,
+    schedule       text
 );
 
 CREATE UNIQUE INDEX nightshift.attempts_live_task_uniq

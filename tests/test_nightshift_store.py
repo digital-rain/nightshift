@@ -111,6 +111,20 @@ def test_create_attempt_records_required_mcps() -> None:
     assert attempt["required_mcps"] == ["slack", "github"]
 
 
+def test_attempts_can_be_listed_by_schedule() -> None:
+    store = SqliteStore()
+    for run_id, task, schedule in (
+        ("r1", "audit-1", "audit"), ("r2", "audit-2", "audit"), ("r3", "other", None),
+    ):
+        _run(store.create_attempt(
+            run_id, task=task, queue=None, worker_id="w1",
+            backend="claude-code", model="auto", base_ref=None, ttl_seconds=60,
+            schedule=schedule,
+        ))
+    found = _run(store.list_attempts(schedule="audit"))
+    assert {a["id"] for a in found} == {"r1", "r2"}
+
+
 def test_create_attempt_workflow_column_roundtrips() -> None:
     store = SqliteStore()
     wf = {

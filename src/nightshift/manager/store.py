@@ -239,6 +239,7 @@ class NightshiftStore(Protocol):
         enhanced: bool = False,
         workflow: dict[str, Any] | None = None,
         kind: str | None = None,
+        schedule: str | None = None,
     ) -> dict[str, Any] | None: ...
     async def get_attempt(self, attempt_id: str) -> dict[str, Any] | None: ...
     async def update_attempt(self, attempt_id: str, **fields: Any) -> None: ...
@@ -250,6 +251,7 @@ class NightshiftStore(Protocol):
         queue: str | None = None,
         worker_id: str | None = None,
         since: str | None = None,
+        schedule: str | None = None,
     ) -> list[dict[str, Any]]: ...
     async def heartbeat_attempt(self, attempt_id: str, ttl_seconds: float) -> None: ...
     async def started_tasks(self, queue: str | None) -> set[str]: ...
@@ -528,6 +530,7 @@ class SqlStoreBase:
         enhanced: bool = False,
         workflow: dict[str, Any] | None = None,
         kind: str | None = None,
+        schedule: str | None = None,
     ) -> dict[str, Any] | None:
         # The ON CONFLICT predicate must match the partial unique index
         # (attempts_live_task_uniq) in migration 20260731000004 *verbatim*
@@ -540,10 +543,11 @@ class SqlStoreBase:
                 INSERT INTO nightshift.attempts
                     (id, task, queue, worker_id, backend, model, repo,
                      required_mcps, validate_cmd, state, title, body, notes,
-                     enhanced, base_ref, workflow, kind, started_at, acquired_at,
+                     enhanced, base_ref, workflow, kind, schedule, started_at,
+                     acquired_at,
                      heartbeat_at, deadline_at)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11,
-                        $12, $13, $14, $15, $17::jsonb, $18, now(), now(), now(),
+                        $12, $13, $14, $15, $17::jsonb, $18, $19, now(), now(), now(),
                         CASE WHEN $10 IN ({_ATTEMPT_LIVE_SQL})
                              THEN now() + ($16 || ' seconds')::interval END)
                 ON CONFLICT (queue, task) WHERE state IN ({_ATTEMPT_LIVE_SQL})
@@ -554,7 +558,7 @@ class SqlStoreBase:
                 json.dumps(required_mcps or []), validate_cmd, state, title, body,
                 notes, enhanced, base_ref, str(int(ttl_seconds)),
                 json.dumps(workflow) if workflow is not None else None,
-                kind,
+                kind, schedule,
             )
         return _attempt_row(row) if row else None
 
@@ -590,6 +594,7 @@ class SqlStoreBase:
         queue: str | None = None,
         worker_id: str | None = None,
         since: str | None = None,
+        schedule: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         values: list[Any] = []
@@ -606,6 +611,9 @@ class SqlStoreBase:
             # SQLite seam re-serializes datetimes to the same ISO format.
             values.append(_parse_since(since))
             clauses.append(f"started_at >= ${len(values)}")
+        if schedule is not None:
+            values.append(schedule)
+            clauses.append(f"schedule = ${len(values)}")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         values.append(limit)
         async with self._connection() as conn:

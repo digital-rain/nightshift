@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from nightshift import playlists as playlists_mod
-from nightshift import repos
+from nightshift import repos, schedules
 from nightshift.config.manager import ManagerConfig
 from nightshift.config.validate import build_get_response, validate_delta, write_delta
 from nightshift.enhance import EnhanceError, enhance_brief
@@ -36,6 +36,7 @@ from nightshift.manager import failure_policy
 from nightshift.manager.api_documents import register_documents_api
 from nightshift.manager.api_playlists import register_playlist_api
 from nightshift.manager.api_repo_tasks import register_repo_tasks_api
+from nightshift.manager.api_schedules import register_schedules_api, run_failed
 from nightshift.manager.registry import Registry
 from nightshift.manager.scheduler import queue_label
 from nightshift.manager.store import NightshiftStore
@@ -46,6 +47,7 @@ from nightshift.manager.wire import (
     jsonable,
     normalize_repo,
 )
+from nightshift.manager.work_orders import task_meta
 from nightshift.queue_config import (
     load_play_priorities,
     load_sort_mode,
@@ -157,6 +159,11 @@ class TaskCreate(BaseModel):
     # :func:`set_task_meta` (compact JSON — Phase 1 encoding).
     docs: list[str | dict[str, Any]] | None = None
     attachments: list[str | dict[str, Any]] | None = None
+    # The form's Repeat setting. A ``schedule`` rule makes this a schedule
+    # rather than a task; the other two only mean something alongside it.
+    schedule: str | None = None
+    timezone: str | None = None
+    no_change: str | None = None
 
 
 class TaskUpdate(BaseModel):
@@ -197,6 +204,11 @@ class TaskUpdate(BaseModel):
     # ``{path, range?, as?, steps?}``.
     docs: list[str | dict[str, Any]] | None = None
     attachments: list[str | dict[str, Any]] | None = None
+    # The form's Repeat setting. A ``schedule`` rule makes this a schedule
+    # rather than a task; the other two only mean something alongside it.
+    schedule: str | None = None
+    timezone: str | None = None
+    no_change: str | None = None
 
 
 class RunRating(BaseModel):
@@ -209,6 +221,9 @@ class RunNotes(BaseModel):
     """Free-form notes on a run record."""
 
     notes: str | None = None
+
+
+_TIMING_FIELDS = ("schedule", "timezone", "no_change")
 
 
 def _validate_priority(value: object) -> int:
@@ -257,6 +272,35 @@ def _workspace_tier(workspace: Path) -> dict:
     }
 
 
+def _task_changes(fields: dict[str, Any]) -> dict[str, object | None]:
+    """The task form's fields as frontmatter/content changes. The Repeat fields
+    are left out: they decide what is written, not how."""
+    changes: dict[str, object | None] = {}
+    for key, value in fields.items():
+        if key in _TIMING_FIELDS:
+            continue
+        if key == "model":
+            # "" / "default" clears the key so the task inherits the default.
+            changes["model"] = None if value in (None, "", "default") else value
+        elif key == "priority":
+            if value is not None:
+                changes["priority"] = _validate_priority(value)
+        elif key == "repo":
+            # "" / "default" clears the override → inherit the queue repo.
+            changes["repo"] = normalize_repo(value)
+        elif key in ("workflow", "planner_model"):
+            # "" clears the workflow selection (a plain task again).
+            changes[key] = value or None
+        elif key in ("docs", "attachments"):
+            # An empty list clears the key so the task returns to
+            # "no docs" (byte-identical to pre-feature); a populated
+            # list is written as compact JSON via _render_meta_value.
+            changes[key] = list(value) if value else None
+        else:
+            changes[key] = value
+    return changes
+
+
 def register_operator_api(
     app: FastAPI,
     *,
@@ -291,6 +335,34 @@ def register_operator_api(
         other git job targeting it (Phase 7)."""
         await asyncio.wrap_future(
             _executors.submit(tasks_repo, partial(commit_tasks, tasks_root, message))
+        )
+
+    async def _tasks_job(message: str, change: Callable[[], Any]) -> Any:
+        """Run a content-store change and its commit as one tasks-repo job, so
+        neither the reconciler nor another edit can land between the two."""
+
+        def job() -> Any:
+            result = change()
+            commit_tasks(tasks_root, message)
+            return result
+
+        return await asyncio.wrap_future(_executors.submit(tasks_repo, job))
+
+    def _timing(body: TaskCreate | TaskUpdate) -> dict[str, str]:
+        return {
+            "rule": body.schedule or "",
+            "timezone": body.timezone or "",
+            "no_change": body.no_change or "success",
+        }
+
+    def _require_repo(queue: str | None, repo: object) -> None:
+        if not (repo or _queue_repo(queue)):
+            raise ValueError("choose a repo: this queue has no default")
+
+    async def _is_running(queue: str | None, task: str) -> bool:
+        return any(
+            a["task"] == task and _queue_from_label(a.get("queue")) == queue
+            for a in await _store().live_attempts()
         )
 
     def _resolve_queue(queue: str | None) -> str | None:
@@ -520,17 +592,7 @@ def register_operator_api(
                 "output_tokens": usage.get("output_tokens"),
                 "duration_ms": int((time.monotonic() - started) * 1000),
             }
-        try:
-            created = create_task(
-                tasks_root, body.title, text, target_rel, original=original
-            )
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except FileExistsError as exc:
-            return JSONResponse({"error": f"task already exists: {exc}"}, status_code=409)
-        # Apply the create pane's settings to the freshly created file. No
-        # await may come between the create above and this write: a worker
-        # polling in the gap would be handed a task the operator disabled.
+        # The create pane's settings, as frontmatter.
         meta_changes: dict[str, object | None] = {}
         for key in ("automerge", "draft", "split"):
             if (flag := getattr(body, key)) is not None:
@@ -565,8 +627,35 @@ def register_operator_api(
             meta_changes["attachments"] = (
                 list(body.attachments) if body.attachments else None
             )
-        if meta_changes:
-            set_task_meta(tasks_root, created["task"], meta_changes, target_rel)
+        if body.schedule:
+            try:
+                _require_repo(target, repo_override)
+                schedule_id = await _tasks_job(
+                    f"nightshift: create schedule {body.title.strip()}",
+                    partial(
+                        schedules.create_schedule, tasks_root, target_rel,
+                        title=body.title, text=text, original=original,
+                        meta=meta_changes, now=datetime.now(UTC),
+                        **_timing(body),
+                    ),
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            created = {"kind": "schedule", "id": schedule_id, "task": None}
+        else:
+            try:
+                created = create_task(
+                    tasks_root, body.title, text, target_rel, original=original
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            except FileExistsError as exc:
+                return JSONResponse({"error": f"task already exists: {exc}"}, status_code=409)
+            # No await may come between the create and this write: a worker
+            # polling in the gap would be handed a task the operator disabled.
+            if meta_changes:
+                set_task_meta(tasks_root, created["task"], meta_changes, target_rel)
+            created |= {"kind": "task", "id": created["task"]}
         if enhance_telemetry is not None:
             await _store().record_enhancement(
                 uuid.uuid4().hex,
@@ -575,7 +664,8 @@ def register_operator_api(
                 ok=True,
                 **enhance_telemetry,
             )
-        await _commit(f"nightshift: create task {created['task']}")
+        if created["kind"] == "task":
+            await _commit(f"nightshift: create task {created['task']}")
         await _emit("queue_changed", queue=target, task=created.get("task"))
         return JSONResponse(created)
 
@@ -591,30 +681,36 @@ def register_operator_api(
         fields = body.model_dump(exclude_unset=True)
         if not fields:
             return JSONResponse({"error": "no fields to update"}, status_code=400)
-        changes: dict[str, object | None] = {}
         try:
-            for key, value in fields.items():
-                if key == "model":
-                    # "" / "default" clears the key so the task inherits the default.
-                    changes["model"] = None if value in (None, "", "default") else value
-                elif key == "priority":
-                    if value is not None:
-                        changes["priority"] = _validate_priority(value)
-                elif key == "repo":
-                    # "" / "default" clears the override → inherit the queue repo.
-                    changes["repo"] = normalize_repo(value)
-                elif key in ("workflow", "planner_model"):
-                    # "" clears the workflow selection (a plain task again).
-                    changes[key] = value or None
-                elif key in ("docs", "attachments"):
-                    # An empty list clears the key so the task returns to
-                    # "no docs" (byte-identical to pre-feature); a populated
-                    # list is written as compact JSON via _render_meta_value.
-                    changes[key] = list(value) if value else None
-                else:
-                    changes[key] = value
+            changes = _task_changes(fields)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        if body.schedule:
+            if await _is_running(target, task):
+                return JSONResponse(
+                    {"error": "stop the run before scheduling this task"},
+                    status_code=409,
+                )
+            try:
+                _require_repo(target, changes.get(
+                    "repo", task_meta(tasks_root, task, target).get("repo")
+                ))
+                schedule_id = await _tasks_job(
+                    f"nightshift: schedule task {task}",
+                    partial(
+                        schedules.task_to_schedule, tasks_root, target_rel, task,
+                        changes=changes, now=datetime.now(UTC), **_timing(body),
+                    ),
+                )
+            except FileNotFoundError:
+                return JSONResponse({"error": "task not found"}, status_code=404)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            # Scheduling starts afresh: no hold or retry counter carries over.
+            _queue_failure_state.pop(queue_label(target), None)
+            await _store().clear_task_state(target, task, reset_progress=True)
+            await _emit("queue_changed", queue=target, task=task)
+            return JSONResponse({"kind": "schedule", "id": schedule_id})
         if "disabled" in changes and not changes.get("disabled"):
             try:
                 current = read_task(tasks_root, task, target_rel)
@@ -655,6 +751,68 @@ def register_operator_api(
             )
         await _emit("queue_changed", queue=target, task=task)
         return JSONResponse(updated)
+
+    @app.patch("/api/schedules/{schedule_id}")
+    async def patch_schedule(
+        schedule_id: str, body: TaskUpdate, queue: str | None = None
+    ) -> JSONResponse:
+        """Save the task form opened on a schedule. ``schedule: null`` (Repeat
+        set to Never) turns it into a task."""
+        target = _resolve_queue(queue)
+        target_rel = playlists_mod.tasks_rel(target)
+        fields = body.model_dump(exclude_unset=True)
+        try:
+            changes = _task_changes(fields)
+            brief = schedules.schedule_brief(tasks_root, target_rel, schedule_id)
+            run = schedules.open_runs(tasks_root, target_rel).get(schedule_id)
+            if fields.get("schedule"):
+                _require_repo(
+                    target, changes.get("repo", brief["frontmatter_raw"].get("repo"))
+                )
+                paused = brief["frontmatter_raw"].get("status") == schedules.PAUSED
+                if (
+                    paused and changes.get("disabled") is False
+                    and run is not None
+                    and await run_failed(_store(), target, schedule_id, run)
+                ):
+                    return JSONResponse(
+                        {"error": "its last run is still failed",
+                         "failed_run": run.task},
+                        status_code=409,
+                    )
+                await _tasks_job(
+                    f"nightshift: edit schedule {schedule_id}",
+                    partial(
+                        schedules.update_schedule, tasks_root, target_rel,
+                        schedule_id, changes=changes, now=datetime.now(UTC),
+                        **_timing(body),
+                    ),
+                )
+                saved = {"kind": "schedule", "id": schedule_id}
+            elif "schedule" in fields:
+                if run is not None and await _is_running(target, run.task):
+                    return JSONResponse(
+                        {"error": "its run is in progress; stop it or wait"},
+                        status_code=409,
+                    )
+                name = await _tasks_job(
+                    f"nightshift: unschedule {schedule_id}",
+                    partial(
+                        schedules.schedule_to_task, tasks_root, target_rel,
+                        schedule_id, changes=changes,
+                    ),
+                )
+                saved = {"kind": "task", "id": name}
+            else:
+                return JSONResponse(
+                    {"error": "schedule is required"}, status_code=400
+                )
+        except FileNotFoundError:
+            return JSONResponse({"error": "schedule not found"}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        await _emit("queue_changed", queue=target)
+        return JSONResponse(saved)
 
     @app.post("/api/tasks/{task}/reset")
     async def reset_task(task: str, queue: str | None = None) -> JSONResponse:
@@ -1251,6 +1409,16 @@ def register_operator_api(
                 yield frame
 
         return StreamingResponse(gen(), media_type="text/event-stream")
+
+    register_schedules_api(
+        app,
+        tasks_root=tasks_root,
+        tasks_repo=tasks_repo,
+        _store=_store,
+        _emit=_emit,
+        _executors=_executors,
+        _resolve_queue=_resolve_queue,
+    )
 
     # ----- branding -------------------------------------------------------- #
 

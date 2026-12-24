@@ -139,6 +139,15 @@
           </div>
         </div>
         <div id="queue-pause-banner" class="pause-banner" hidden></div>
+        <div class="segmented queue-tabs" role="group" aria-label="Queue view">
+          <button id="queue-tab-next" type="button" class="seg-opt on">Up Next</button>
+          <button id="queue-tab-scheduled" type="button" class="seg-opt">Scheduled</button>
+        </div>
+        <div id="queue-scheduled-pane" hidden>
+          <ul id="schedules" class="queue"></ul>
+          <p id="schedules-empty" class="empty" hidden>No scheduled tasks. Add a task and set Repeat.</p>
+        </div>
+        <div id="queue-next-pane">
         <h2 class="queue-upnext">UP NEXT <span id="queue-count" class="count"></span>
           <!-- Header controls, right-aligned as a pair: filter out the disabled
                rows, and switch between manual and priority order. -->
@@ -166,6 +175,7 @@
         </h2>
         <ul id="queue" class="queue"></ul>
         <p id="queue-empty" class="empty" hidden>No pending tasks.</p>
+        </div>
       </section>
 
       <section id="screen-playlists" class="screen screen-playlists" aria-label="Playlists">
@@ -538,6 +548,7 @@
          Loaded before app.js so the global `Analytics` exists when the stats
          page mounts. -->
     <script src="analytics.js"></script>
+    <script src="schedules.js"></script>
     <script src="app.js"></script>
     <!-- Workflow editor panel (workflow-editor spec §5): loaded after app.js so
          it can reuse its globals (getJSON, expando, renderMarkdown, setView). -->

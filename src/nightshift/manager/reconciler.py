@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import Any
 
 from nightshift import playlists as playlists_mod
-from nightshift import repos
+from nightshift import repos, schedules
 from nightshift.auto_import import (
     auto_import_repos,
     imported_brief_text,
@@ -96,6 +96,7 @@ from nightshift.lifecycle import (
     TaskHoldKind,
     Transition,
 )
+from nightshift.manager.api_schedules import run_failed
 from nightshift.manager.landing import land_locked
 from nightshift.manager.registry import Registry
 from nightshift.manager.scheduler import (
@@ -200,6 +201,8 @@ class Reconciler:
         # (brief drops are content-store jobs).
         sync_throttle: SyncThrottle,
         tasks_repo: str,
+        fire_schedules: bool = True,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._workspace = workspace
         self._tasks_root = tasks_root
@@ -215,6 +218,8 @@ class Reconciler:
         self._repo_warnings = repo_warnings
         self._sync_throttle = sync_throttle
         self._tasks_repo = tasks_repo
+        self._fire_schedules_enabled = fire_schedules
+        self.clock = clock
         # Per-repo wall-clock of the last gh check (cadences.ci_refresh_seconds).
         self._ci_checked_at: dict[str, float] = {}
         self._ci_transient_misses: dict[str, int] = {}
@@ -260,6 +265,7 @@ class Reconciler:
         # Before hold set/clear so a brief pulled this tick is reconciled as a
         # candidate immediately rather than a full poll interval later.
         await self._run_duty("host queue auto-import", self._auto_import_host_queues)
+        await self._run_duty("schedules", self._fire_schedules)
         await self._run_duty("hold set/clear", self._reconcile_holds)
         await self._run_duty("worker liveness", self._mark_workers_offline)
         await self._run_duty("resolve reaping", self._reap_resolves)
@@ -946,6 +952,70 @@ class Reconciler:
                     "replaced": entry.replaces,
                 },
             )
+
+    # ------------------------------------------------------------------ #
+    # Schedules (docs/specs/2026-12-24-scheduled-tasks-spec.md)
+    # ------------------------------------------------------------------ #
+
+    async def _fire_schedules(self) -> None:
+        """Queue a run for each due schedule, and pause a schedule whose open
+        run failed. One broken schedule never stops the others."""
+        if not self._fire_schedules_enabled:
+            return
+        for queue in self._all_queues():
+            if playlists_mod.is_disabled(self._tasks_root, queue):
+                continue
+            tasks_rel = playlists_mod.tasks_rel(queue)
+            items = await asyncio.to_thread(
+                schedules.list_schedules, self._tasks_root, tasks_rel
+            )
+            active = [s for s in items if s.active and not s.error]
+            if not active:
+                continue
+            runs = await asyncio.to_thread(
+                schedules.open_runs, self._tasks_root, tasks_rel
+            )
+            for item in active:
+                try:
+                    await self._advance_schedule(queue, item, runs.get(item.id))
+                except Exception:
+                    _log.warning(
+                        "reconciler: schedule %s/%s failed; continuing",
+                        queue_label(queue), item.id, exc_info=True,
+                    )
+
+    async def _advance_schedule(
+        self, queue: str | None, item: schedules.Schedule,
+        run: schedules.OpenRun | None,
+    ) -> None:
+        tasks_rel = playlists_mod.tasks_rel(queue)
+        now = self.clock()
+        if run is not None and await run_failed(
+            self._store(), queue, item.id, run
+        ):
+            change = partial(
+                schedules.pause_for_failure,
+                self._tasks_root, tasks_rel, item.id, run.task,
+            )
+            message = f"nightshift: pause schedule {item.id} (run failed)"
+        elif item.due_slot(now) is not None:
+            # With a run still open this only completes a record a crash cut
+            # short; otherwise fire() leaves the position where it is.
+            change = partial(
+                schedules.fire, self._tasks_root, tasks_rel, item.id, now
+            )
+            message = f"nightshift: queue scheduled run of {item.id}"
+        else:
+            return
+
+        def job() -> object:
+            result = change()
+            if result:
+                commit_tasks(self._tasks_root, message, pathspecs=(tasks_rel,))
+            return result
+
+        if await asyncio.wrap_future(self._executors.submit(self._tasks_repo, job)):
+            await self._emit("queue_changed", queue=queue)
 
     async def _commit_store(self, message: str) -> None:
         """Commit content-store churn as a tasks-repo executor job, mirroring

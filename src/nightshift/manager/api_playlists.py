@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from nightshift import playlists as playlists_mod
-from nightshift import repos
+from nightshift import repos, schedules
 from nightshift.auto_import import (
     HOST_QUEUE_KEY,
     auto_import_repos,
@@ -163,6 +163,11 @@ def register_playlist_api(
             repo = cfg.get("repo")
             row = ci_rows.get(repo) if repo and repo in monitored else None
             entry["ci_state"] = row.get("state") if row else None
+            # Schedules stopped by a failed run, so the page can say so.
+            entry["schedules_failed"] = sum(
+                not s.active and s.paused_reason == schedules.BY_FAILURE
+                for s in schedules.list_schedules(tasks_root, entry["name"])
+            )
             hold = held.get(entry["name"])
             if hold and hold["kind"] == TaskHoldKind.CI_RED and row:
                 hold = {**hold, "detail": row.get("detail"), "url": row.get("url")}
