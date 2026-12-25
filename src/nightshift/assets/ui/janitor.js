@@ -384,8 +384,10 @@ function inventoryDiscover(page) {
   const run = data.timing.open_run;
   const row = document.createElement("div");
   row.className = "settings-row";
-  const button = janitorButton("Discover", () => janitorAct(page, () =>
-    sendJanitor(queue, "POST", "/discover", {})));
+  const button = janitorButton("Discover", () => {
+    page.inventoryOpen = true;  // to stay open when the rows arrive
+    return janitorAct(page, () => sendJanitor(queue, "POST", "/discover", {}));
+  });
   let note = data.inventory.rows.length
     ? "Looks for areas and concepts that are not listed yet. Your rows stay as they are, and ones you removed are not added again."
     : "An agent reads the repository and lists what is worth reviewing. You can then change the list.";
