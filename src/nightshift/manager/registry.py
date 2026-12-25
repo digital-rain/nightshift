@@ -98,6 +98,13 @@ class Registry:
             out.update(str(m) for m in (w.get("mcps") or []))
         return out
 
+    async def janitor_workers(self) -> dict[str, set[str]]:
+        """Every non-offline worker that can do a Janitor run, and its models."""
+        return {
+            w["id"]: {str(m) for m in (w.get("models") or [])}
+            for w in await self._live_workers() if w["meta"].get("janitor")
+        }
+
     async def online_worker_ids(self) -> set[str]:
         """Ids of every non-offline worker (for queue-dedication liveness)."""
         return {w["id"] for w in await self._live_workers()}

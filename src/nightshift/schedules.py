@@ -40,6 +40,10 @@ from nightshift.task_files import (
 
 SCHEDULES_DIR = "schedules"
 RUN_KIND = "scheduled"
+# The Janitor's schedule (nightshift.janitor). No other schedule may have this
+# id, and it cannot be deleted or converted, which would separate it from its
+# inventory and findings.
+JANITOR_ID = "_janitor"
 ACTIVE = "active"
 PAUSED = "paused"
 MIN_PERIOD = timedelta(minutes=15)
@@ -55,6 +59,9 @@ _UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
 _SCHEDULE_KEYS = (
     "schedule", "timezone", "status", "paused_reason", "paused_by",
     "anchor", "last_slot", "last_task", PROVENANCE_KEY, SOURCE_DIGEST_KEY,
+    # The Janitor's settings.
+    "areas_per_run", "max_findings", "max_open", "auto_promote",
+    "finding_priority",
 )
 # State a task may carry that must not survive becoming a template.
 _TASK_STATE_KEYS = (
@@ -304,6 +311,14 @@ def _free_name(directory: Path, name: str) -> str:
     return candidate
 
 
+def refuse_janitor(schedule_id: str) -> None:
+    if schedule_id == JANITOR_ID:
+        raise ValueError(
+            f"{JANITOR_ID} is reserved for the Janitor, which is changed on the "
+            "playlist's info page"
+        )
+
+
 def check_supported(meta: dict[str, object]) -> None:
     for key, label in _UNSUPPORTED.items():
         if meta.get(key):
@@ -387,6 +402,7 @@ def update_schedule(
 
 
 def delete_schedule(tasks_root: Path, tasks_rel: str, schedule_id: str) -> None:
+    refuse_janitor(schedule_id)
     _path(tasks_root, tasks_rel, schedule_id).unlink()
 
 
@@ -396,6 +412,7 @@ def task_to_schedule(
     rule: str, timezone: str, no_change: str, now: datetime,
 ) -> str:
     """Turn a queued task into a schedule and return the schedule's id."""
+    refuse_janitor(task)
     source = tasks_root / tasks_rel / f"{task}.md"
     meta = read_task(tasks_root, task, tasks_rel)["frontmatter_raw"]
     check_supported({**meta, **changes})
@@ -420,6 +437,7 @@ def schedule_to_task(
 ) -> str:
     """Turn a schedule into one ordinary task and return the task's name. An
     open run becomes that task, so the work is never queued twice."""
+    refuse_janitor(schedule_id)
     path = _path(tasks_root, tasks_rel, schedule_id)
     directory = tasks_root / tasks_rel
     run = open_runs(tasks_root, tasks_rel).get(schedule_id)
@@ -476,9 +494,10 @@ def published_timing(meta: dict[str, object]) -> dict[str, str]:
     }
 
 
-def published_error(meta: dict[str, object]) -> str | None:
+def published_error(name: str, meta: dict[str, object]) -> str | None:
     """Why a published brief cannot become a schedule, on one line, or None."""
     try:
+        refuse_janitor(name)
         check_supported(meta)
         _timing(**published_timing(meta), now=datetime.now(UTC))
     except ValueError as exc:
@@ -494,6 +513,7 @@ def import_schedule(
     it replaces the schedule called ``name``, which keeps its status and, unless
     the timing changed, its position. A brief can pause a schedule but never
     re-activate one: the pause may be the operator's, or a failed run's."""
+    refuse_janitor(name)
     meta = split_frontmatter(text)[0]
     timing = published_timing(meta)
     paused = is_disabled(meta) or is_quarantined(meta)

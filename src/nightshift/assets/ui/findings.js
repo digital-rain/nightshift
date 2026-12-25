@@ -1,0 +1,449 @@
+// The FINDINGS section of Up Next: what the Janitor found, held until the
+// operator promotes or removes it. Also the two sections' folding, and the page
+// opened on a finding. Loaded before app.js and shares its globals.
+
+const JANITOR_ID = "_janitor";
+const FINDING_DRAG = "application/x-nightshift-finding";
+
+// `queueParam` leaves the main queue out, which the server reads as "the focused
+// one". These pages can show another queue, so they always name theirs.
+function namedQueue(queue = state.activePlaylist) {
+  return `?queue=${encodeURIComponent(queue || "")}`;
+}
+
+function noFindings() {
+  return { findings: [], on: false, timing: null, auto_promote: false, last_run: null };
+}
+
+async function loadFindings() {
+  try {
+    state.findings = await getJSON(`/api/findings${namedQueue()}`);
+  } catch { state.findings = noFindings(); }
+  const present = new Set(state.findings.findings.map((f) => f.name));
+  for (const name of [...state.selectedFindings]) {
+    if (!present.has(name)) state.selectedFindings.delete(name);
+  }
+}
+
+// ----- folding -------------------------------------------------------------
+
+// One per section: [localStorage key, header button, folded part, header controls].
+const FOLDS = {
+  next: ["nightshift-fold-next", "queue-fold", "queue-list", "queue-actions"],
+  findings: ["nightshift-fold-findings", "findings-fold", "findings-list", "findings-actions"],
+};
+
+function isFolded(section) {
+  return localStorage.getItem(FOLDS[section][0]) === "1";
+}
+
+function syncFold(section) {
+  const [, head, list, actions] = FOLDS[section];
+  const folded = isFolded(section);
+  $(head).setAttribute("aria-expanded", folded ? "false" : "true");
+  $(list).hidden = folded;
+  $(actions).hidden = folded;
+}
+
+// Folding drops the section's selection, so Delete never acts on hidden rows.
+function toggleFold(section) {
+  localStorage.setItem(FOLDS[section][0], isFolded(section) ? "0" : "1");
+  if (section === "next") clearTaskSelection();
+  else state.selectedFindings.clear();
+  renderQueue();
+}
+
+// ----- selection -----------------------------------------------------------
+
+// Only one of the two lists has a selection at a time.
+function clearTaskSelection() {
+  state.selectedTasks.clear();
+  state.selectedTask = null;
+}
+
+function selectFinding(name, { extend = false } = {}) {
+  clearTaskSelection();
+  const chosen = state.selectedFindings;
+  if (!extend) {
+    chosen.clear();
+    chosen.add(name);
+  } else if (!chosen.delete(name)) {
+    chosen.add(name);
+  }
+  renderQueue();
+}
+
+// The selection in list order, or every finding shown.
+function findingTargets() {
+  const names = state.findings.findings.map((f) => f.name);
+  const chosen = names.filter((n) => state.selectedFindings.has(n));
+  return chosen.length ? chosen : names;
+}
+
+// Keys while findings are selected. True when the key was used here.
+function findingsKeydown(e) {
+  if (state.view !== "queue" || !state.selectedFindings.size) return false;
+  e.preventDefault();
+  if (e.key === "Delete" || e.key === "Backspace") {
+    removeFindings(findingTargets());
+  } else if (e.key === "Enter") {
+    openFinding(findingTargets()[0]);
+  } else {
+    const names = state.findings.findings.map((f) => f.name);
+    const [first] = findingTargets();
+    const next = names.indexOf(first) + (e.key === "ArrowDown" ? 1 : -1);
+    selectFinding(names[Math.max(0, Math.min(names.length - 1, next))]);
+  }
+  return true;
+}
+
+// ----- the list ------------------------------------------------------------
+
+function renderFindings() {
+  renderList("findings", renderFindingsNow);
+}
+
+function renderFindingsNow() {
+  const { findings, on } = state.findings;
+  $("findings-section").hidden = !on && !findings.length;
+  $("findings-count").textContent = findings.length ? `(${findings.length})` : "";
+  const ul = $("findings");
+  ul.innerHTML = "";
+  for (const item of findings) ul.append(findingRow(item));
+  $("findings-empty").hidden = findings.length > 0;
+  $("findings-empty").textContent = findingsEmptyText(state.findings);
+  const n = state.selectedFindings.size;
+  $("findings-promote").textContent = n ? `Promote (${n})` : "Promote all";
+  $("findings-remove").textContent = n ? `Remove (${n})` : "Clear all";
+  $("findings-promote").disabled = $("findings-remove").disabled = !findings.length;
+  syncFold("findings");
+}
+
+// What an empty section says: the last run, the next one, and where findings go.
+function findingsEmptyText({ last_run: last, timing, auto_promote: auto }) {
+  const parts = [];
+  if (!last) {
+    parts.push("No run has reported yet.");
+  } else {
+    const what = last.survey ? "surveyed the repository"
+      : `reviewed ${last.rows.map((r) => r.name).join(", ")}`;
+    parts.push(`No findings waiting. The last run ${what} (${formatWhen(last.at)}).`);
+  }
+  if (timing) {
+    const [text, attention] = scheduleState(timing);
+    if (attention || timing.held || timing.open_run) parts.push(`${text}.`);
+    else if (timing.active && timing.next.length) {
+      parts.push(`Next run ${formatSlot(timing.next[0], timing.timezone)}.`);
+    }
+  }
+  if (auto) parts.push("Auto-promote is on, so findings go straight to UP NEXT.");
+  return parts.join(" ");
+}
+
+function smallBadge(text, title, cls = "") {
+  const badge = document.createElement("span");
+  badge.className = `badge ${cls}`.trim();
+  badge.textContent = text;
+  badge.title = title;
+  return badge;
+}
+
+function decisionBadge() {
+  return smallBadge("Needs decision",
+    "The brief asks a question. Answer it there, then enable the task.", "schedule-attention");
+}
+
+function findingRow(item) {
+  const li = document.createElement("li");
+  li.className = "q-item finding-row";
+  li.dataset.finding = item.name;
+  li.title = "Click to select · shift-click to multi-select · double-click to open · Delete to remove";
+  li.classList.toggle("selected", state.selectedFindings.has(item.name));
+
+  const grip = document.createElement("span");
+  grip.className = "q-grip";
+  grip.title = "Drag to reorder, or to UP NEXT to promote";
+  grip.setAttribute("aria-hidden", "true");
+  grip.innerHTML = "&#8942;&#8942;";
+  grip.draggable = true;
+  grip.addEventListener("click", (e) => e.stopPropagation());
+  grip.addEventListener("dragstart", (e) => {
+    dragTask = null;
+    const names = state.selectedFindings.has(item.name) ? findingTargets() : [item.name];
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData(FINDING_DRAG, JSON.stringify(names));
+    li.classList.add("dragging");
+  });
+  grip.addEventListener("dragend", () => {
+    li.classList.remove("dragging");
+    clearDropMarks();
+  });
+
+  const main = document.createElement("div");
+  main.className = "q-main";
+  const title = document.createElement("div");
+  title.className = "q-title";
+  title.textContent = item.title;
+  const where = document.createElement("div");
+  where.className = "q-file";
+  where.textContent = item.locations.join(", ");
+  main.append(title, where);
+  li.append(grip, main);
+
+  if (item.new) li.append(smallBadge("New", "From the latest run", "now"));
+  if (item.needs_decision) li.append(decisionBadge());
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "q-menu-btn";
+  more.textContent = ELLIPSIS_GLYPH;
+  more.setAttribute("aria-label", "Finding actions");
+  more.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const anchor = more.getBoundingClientRect();
+    if (!state.selectedFindings.has(item.name)) selectFinding(item.name);
+    openFindingMenu(anchor, item);
+  });
+  li.append(more);
+  li.addEventListener("click", (e) => selectFinding(item.name, { extend: e.shiftKey }));
+  li.addEventListener("dblclick", () => openFinding(item.name));
+  return li;
+}
+
+function openFindingMenu(anchor, item) {
+  const targets = findingTargets();
+  const suffix = targets.length > 1 ? ` (${targets.length})` : "";
+  openActionMenu(anchor, [
+    ["Open", () => openFinding(item.name)],
+    [`Promote${suffix}`, () => promoteFindings(targets)],
+    [`Remove${suffix}`, () => removeFindings(targets)],
+  ]);
+}
+
+// ----- actions -------------------------------------------------------------
+
+async function promoteFindings(names, { before = null, queue = state.activePlaylist } = {}) {
+  const { ok, data } = await sendJSON(
+    `/api/findings/promote${namedQueue(queue)}`, "POST", { names, before });
+  if (!ok) alert((data && data.error) || "could not promote");
+  await loadQueue();
+  return ok;
+}
+
+async function removeFindings(names, queue = state.activePlaylist) {
+  const what = names.length === 1 ? "this finding" : `these ${names.length} findings`;
+  if (!confirm(`Remove ${what}? The Janitor will not report ${names.length === 1 ? "it" : "them"} again.`)) {
+    return false;
+  }
+  const { ok, data } = await sendJSON(
+    `/api/findings/remove${namedQueue(queue)}`, "POST", { names });
+  if (!ok) alert((data && data.error) || "could not remove");
+  await loadQueue();
+  return ok;
+}
+
+// Put `moved` before the finding `before`, or last when it is null.
+async function reorderFindings(moved, before) {
+  const list = state.findings.findings;
+  const rest = list.filter((f) => !moved.includes(f.name));
+  const at = before === null ? rest.length : rest.findIndex((f) => f.name === before);
+  rest.splice(at, 0, ...list.filter((f) => moved.includes(f.name)));
+  state.findings.findings = rest;
+  renderFindings();
+  const { ok, data } = await sendJSON(
+    `/api/findings/order${namedQueue()}`, "PUT", { names: rest.map((f) => f.name) });
+  if (ok) return;
+  alert((data && data.error) || "could not save the order");
+  await loadQueue();
+}
+
+// ----- dragging ------------------------------------------------------------
+
+function clearDropMarks() {
+  for (const el of document.querySelectorAll(".drop-before, .drop-after, .drop-end")) {
+    el.classList.remove("drop-before", "drop-after", "drop-end");
+  }
+}
+
+// The row under the pointer and which half of it, or null off the rows.
+function dropSpot(e, attribute) {
+  const row = e.target.closest(`[data-${attribute}]`);
+  if (!row) return null;
+  const box = row.getBoundingClientRect();
+  return { row, name: row.dataset[attribute], after: e.clientY > box.top + box.height / 2 };
+}
+
+// The name a drop goes before: the row, or the one after it. Null is the end.
+function dropBefore(names, spot) {
+  if (!spot) return null;
+  return names[names.indexOf(spot.name) + (spot.after ? 1 : 0)] ?? null;
+}
+
+// Accept findings on `el`; `spotOf(event)` is where they would land, null for the end.
+function acceptFindings(el, spotOf, onDrop) {
+  el.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes(FINDING_DRAG)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    clearDropMarks();
+    const spot = spotOf(e);
+    if (spot) spot.row.classList.add(spot.after ? "drop-after" : "drop-before");
+    else el.classList.add("drop-end");
+  });
+  el.addEventListener("dragleave", (e) => {
+    if (!el.contains(e.relatedTarget)) clearDropMarks();
+  });
+  el.addEventListener("drop", (e) => {
+    const data = e.dataTransfer.getData(FINDING_DRAG);
+    if (!data) return;
+    e.preventDefault();
+    clearDropMarks();
+    onDrop(JSON.parse(data), spotOf(e));
+  });
+}
+
+function wireFindings() {
+  $("queue-fold").addEventListener("click", () => toggleFold("next"));
+  $("findings-fold").addEventListener("click", () => toggleFold("findings"));
+  $("findings-promote").addEventListener("click", () => promoteFindings(findingTargets()));
+  $("findings-remove").addEventListener("click", () => removeFindings(findingTargets()));
+  acceptFindings($("findings"), (e) => dropSpot(e, "finding"), (moved, spot) => {
+    const names = state.findings.findings.map((f) => f.name);
+    let before = dropBefore(names, spot);
+    // Dropped on part of what is being moved: the next row that stays.
+    while (before !== null && moved.includes(before)) before = names[names.indexOf(before) + 1] ?? null;
+    reorderFindings(moved, before);
+  });
+  // A list sorted by priority has no positions to drop at.
+  const taskSpot = (e) => (state.sortMode === "priority" ? null : dropSpot(e, "task"));
+  acceptFindings($("queue-list"), taskSpot, (names, spot) =>
+    promoteFindings(names, { before: dropBefore(state.queue.map((i) => i.task), spot) }));
+  acceptFindings($("queue-head"), () => null, (names) => promoteFindings(names));
+}
+
+// ----- the page opened on a finding ----------------------------------------
+
+function openFinding(name, queue = state.activePlaylist) {
+  const back = state.view === "detail" ? state.detailReturn : state.view;
+  clearDetailState();
+  state.detailFinding = { name, queue };
+  state.detailReturn = back;
+  setView("detail");
+}
+
+async function renderFindingDetail() {
+  const open = state.detailFinding;
+  const url = `/api/findings/${encodeURIComponent(open.name)}${namedQueue(open.queue)}`;
+  let brief = null;
+  try { brief = await getJSON(url); } catch { /* shown as gone below */ }
+  if (state.detailFinding !== open || state.view !== "detail") return;
+  const body = $("detail-screen-body");
+  body.innerHTML = "";
+  $("detail-screen-title").textContent = brief ? brief.title : open.name;
+  if (!brief) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = "This finding was promoted or removed.";
+    body.append(p);
+    return;
+  }
+
+  const meta = brief.frontmatter_raw;
+  const pairs = [
+    ["Status", "In FINDINGS: no worker takes it until it is promoted"],
+    ["Found", formatWhen(meta.found_at)],
+    ["Where", meta.locations || "—"],
+  ];
+  if (meta.needs_decision) {
+    pairs.push(["Decision", "The brief asks a question. It is promoted disabled; answer it there, then enable it."]);
+  }
+  body.append(
+    metaGrid(pairs),
+    playlistInfoField("Title", brief.title, "finding-title"),
+    markdownField("Brief", brief.body, "finding-body", { rows: 16 }),
+  );
+
+  const err = document.createElement("p");
+  err.className = "error detail-save-error";
+  err.hidden = true;
+  const save = async () => {
+    const title = $("finding-title").value;
+    const text = $("finding-body").value;
+    if (title === brief.title && text === brief.body) return true;
+    const { ok, data } = await sendJSON(url, "PUT", { title, body: text });
+    if (!ok) {
+      err.textContent = (data && data.error) || "could not save the finding";
+      err.hidden = false;
+    }
+    return ok;
+  };
+  const button = (text, cls, act) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `btn ${cls}`.trim();
+    b.textContent = text;
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      const done = await act();
+      b.disabled = false;
+      if (done) closeDetailScreen();
+    });
+    return b;
+  };
+  const actions = document.createElement("div");
+  actions.className = "detail-actions";
+  actions.append(
+    button("Remove", "danger", () => removeFindings([open.name], open.queue)),
+    err,
+    button("Promote", "", async () =>
+      await save() && promoteFindings([open.name], { queue: open.queue })),
+    button("Save", "primary", async () => {
+      const ok = await save();
+      if (ok) await loadQueue();
+      return ok;
+    }),
+  );
+  body.append(actions);
+}
+
+// ----- a Janitor run in History --------------------------------------------
+
+// What the run reviewed, and links to what it found that still exists.
+function janitorRunPanel(run, rec) {
+  const { panel, body } = expando("Janitor", { open: true });
+  const block = rec.workflow || {};
+  const rows = (block.rows || []).map((r) => `${r.name} (${r.kind})`).join(", ");
+  body.append(metaGrid([["Reviewed", block.survey ? "Survey of the repository" : rows || "—"]]));
+  const queue = run.playlist === "main" ? null : run.playlist;
+  Promise.all([
+    getJSON(`/api/findings${namedQueue(queue)}`),
+    getJSON(`/api/queue${namedQueue(queue)}`),
+  ]).then(([held, tasks]) => {
+    const links = [
+      ...held.findings.filter((f) => f.found_by === rec.task)
+        .map((f) => [f.title, () => openFinding(f.name, queue)]),
+      ...tasks.filter((t) => t.found_by === rec.task)
+        .map((t) => [`${t.title} (promoted)`, () => openTaskIn(t.task, queue)]),
+    ];
+    for (const [text, act] of links) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "link-btn";
+      b.textContent = text;
+      b.addEventListener("click", act);
+      body.append(b);
+    }
+    if (!links.length) {
+      const note = document.createElement("div");
+      note.className = "ctl-note";
+      note.textContent = "None of its findings is waiting in FINDINGS or UP NEXT.";
+      body.append(note);
+    }
+  }).catch(() => { /* the rows above still stand */ });
+  return panel;
+}
+
+// Open a task of another playlist, which needs that playlist focused.
+async function openTaskIn(task, queue) {
+  if (state.activePlaylist !== queue) await activatePlaylist(queue, "queue");
+  await openTaskDetail(task);
+}

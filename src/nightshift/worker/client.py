@@ -72,6 +72,7 @@ class ManagerClient:
                 "priorities": priorities,
                 "models": models,
                 "mcps": mcps,
+                "janitor": True,  # this version can do Janitor runs
                 "exclude_queues": exclude_queues,
             },
         )

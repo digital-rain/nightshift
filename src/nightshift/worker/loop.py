@@ -44,6 +44,8 @@ _LOCAL_HISTORY_EXCLUDE = frozenset({
     # Workflow doc-step fields: the document can be large and neither is shown
     # in the local Now/History UI — keep them off the on-disk record.
     "document", "signal",
+    # A Janitor run's report, for the same reason.
+    "janitor",
 })
 
 
@@ -72,7 +74,7 @@ class WorkerLoop:
         self.last_error_at: float | None = None
 
     def checkin(self) -> None:
-        checkin_meta: dict[str, Any] = {"pid": _safe_pid()}
+        checkin_meta: dict[str, Any] = {"pid": _safe_pid(), "janitor": True}
         if self.cfg.worker_url:
             checkin_meta["worker_url"] = self.cfg.worker_url
         resp = self.client.checkin(

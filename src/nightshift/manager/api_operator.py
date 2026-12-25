@@ -24,8 +24,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from nightshift import janitor, repos, schedules
 from nightshift import playlists as playlists_mod
-from nightshift import repos, schedules
 from nightshift.config.manager import ManagerConfig
 from nightshift.config.validate import build_get_response, validate_delta, write_delta
 from nightshift.enhance import EnhanceError, enhance_brief
@@ -34,6 +34,7 @@ from nightshift.git.store import commit_tasks
 from nightshift.lifecycle import AttemptRef, AttemptState, TaskHoldKind
 from nightshift.manager import failure_policy
 from nightshift.manager.api_documents import register_documents_api
+from nightshift.manager.api_janitor import register_janitor_api
 from nightshift.manager.api_playlists import register_playlist_api
 from nightshift.manager.api_repo_tasks import register_repo_tasks_api
 from nightshift.manager.api_schedules import register_schedules_api, run_failed
@@ -762,6 +763,7 @@ def register_operator_api(
         target_rel = playlists_mod.tasks_rel(target)
         fields = body.model_dump(exclude_unset=True)
         try:
+            schedules.refuse_janitor(schedule_id)
             changes = _task_changes(fields)
             brief = schedules.schedule_brief(tasks_root, target_rel, schedule_id)
             run = schedules.open_runs(tasks_root, target_rel).get(schedule_id)
@@ -911,6 +913,19 @@ def register_operator_api(
             return JSONResponse({"error": "queue not found"}, status_code=404)
         return JSONResponse({"repo": _queue_repo(target)})
 
+    async def _save_repo(queue: str | None, repo: str | None) -> None:
+        """Bind the queue to ``repo``. A different one turns its Janitor off in
+        the same commit, because the inventory describes the old repo."""
+        rel = playlists_mod.tasks_rel(queue)
+
+        def change() -> None:
+            if repo != _queue_repo(queue):
+                janitor.turn_off(tasks_root, rel)
+            save_queue_config_value(tasks_root, "repo", repo, rel)
+
+        await _tasks_job(f"nightshift: set repo {queue_label(queue)}", change)
+        await _emit("queue_changed", queue=queue, payload={"repo": repo})
+
     async def _set_queue_repo(target: str | None, req: QueueConfig) -> JSONResponse:
         """Persist a queue's default target repo into its ``config.json`` and
         commit the content store. A null/empty value clears the binding; a
@@ -929,10 +944,7 @@ def register_operator_api(
                 )},
                 status_code=400,
             )
-        target_rel = playlists_mod.tasks_rel(target)
-        save_queue_config_value(tasks_root, "repo", repo_value, target_rel)
-        await _commit(f"nightshift: set repo {queue_label(target)}")
-        await _emit("queue_changed", queue=target, payload={"repo": repo_value})
+        await _save_repo(target, repo_value)
         return JSONResponse({"repo": repo_value})
 
     @app.put("/api/queue/config")
@@ -1158,7 +1170,9 @@ def register_operator_api(
         _queue_from_label=_queue_from_label,
         _all_queues=_all_queues,
         _queue_repo=_queue_repo,
+        _save_repo=_save_repo,
         _commit=_commit,
+        _tasks_job=_tasks_job,
     )
 
     register_repo_tasks_api(
@@ -1410,7 +1424,7 @@ def register_operator_api(
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 
-    register_schedules_api(
+    schedule_ops = register_schedules_api(
         app,
         tasks_root=tasks_root,
         tasks_repo=tasks_repo,
@@ -1418,6 +1432,16 @@ def register_operator_api(
         _emit=_emit,
         _executors=_executors,
         _resolve_queue=_resolve_queue,
+    )
+
+    register_janitor_api(
+        app,
+        workspace=workspace,
+        tasks_root=tasks_root,
+        _resolve_queue=_resolve_queue,
+        _queue_exists=_queue_exists,
+        _queue_repo=_queue_repo,
+        _schedules=schedule_ops,
     )
 
     # ----- branding -------------------------------------------------------- #

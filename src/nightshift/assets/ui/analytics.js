@@ -46,6 +46,8 @@
  * worker loop ({worker, preflight, validate, total} — only phases the run
  * entered); null/absent on runs that predate the instrumentation, so every
  * time stat below skips absent phases rather than counting them as zero.
+ * `schedule` is the id of the schedule that created the run (manager records
+ * only); "_janitor" drives the "Janitor" split.
  * Optional (manager records only): enhanced (bool — the brief went through
  * the enhance-on-create rewrite) and rating ('up' | 'down' | null — the
  * operator's thumbs verdict), which drive the "Brief enhancement" panel; and
@@ -696,6 +698,31 @@
 
   function isCiResolution(r) {
     return r.kind === "ci_resolution";
+  }
+
+  // A Janitor run reviews code and never lands a change, so counting it as task
+  // throughput would lower the land rate and raise the cost per landed change.
+  function isJanitor(r) {
+    return r.schedule === "_janitor";
+  }
+
+  function renderJanitor(container, runs) {
+    const agg = aggregate(runs.filter(isJanitor));
+    if (!agg.runs) return;
+    const panel = el("div", "an-panel");
+    panel.append(el("h3", "an-panel-title", "Janitor"));
+    const row = el("div", "an-kpi-row");
+    row.append(kpiCard("Runs", String(agg.runs), "reviews of the repository"));
+    row.append(kpiCard(
+      "Time / run",
+      fmtDur(agg.avgDuration),
+      agg.durRuns ? fmtDur(agg.durTotal) + " total" : "no timings yet"
+    ));
+    row.append(kpiCard("Cost", agg.hasCost ? fmtMoney(agg.cost) : "—", agg.runs + " runs"));
+    panel.append(row);
+    panel.append(el("div", "an-note",
+      "Janitor runs report findings and land nothing; excluded from the panels above."));
+    container.append(panel);
   }
 
   // CI-resolution runs are a distinct workload: they are reactive, usually
@@ -1552,8 +1579,10 @@
       // exclude them from every panel below (they'd flatter both this
       // window's numbers and the delta against `prior`) and give them their
       // own card instead (renderCiResolution, fed the unfiltered `current`).
-      const taskCurrent = current.filter((r) => !isCiResolution(r));
-      const taskPrior = prior.filter((r) => !isCiResolution(r));
+      // Janitor runs likewise.
+      const isTask = (r) => !isCiResolution(r) && !isJanitor(r);
+      const taskCurrent = current.filter(isTask);
+      const taskPrior = prior.filter(isTask);
       const ciCurrent = current.filter(isCiResolution);
       const ciPrior = prior.filter(isCiResolution);
       renderKpiHeader(
@@ -1571,6 +1600,7 @@
       renderTimeBreakdown(body, "Time by backend", taskCurrent, (r) => r.backend);
       renderTimeBreakdown(body, "Time by queue", taskCurrent, (r) => r.queue);
       renderEnhancement(body, taskCurrent);
+      renderJanitor(body, current);
       renderCiResolution(body, current);
       renderCiReliability(body, ciCurrent, hours);
       renderWaste(body, taskCurrent);

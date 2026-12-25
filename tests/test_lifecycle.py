@@ -75,6 +75,8 @@ PREVIOUS_SUBMIT_PAYLOAD_KEYS = frozenset({
     # Additive workflow fields (spec §5); a manager receiving a payload without
     # them defaults both to None (wire-compat).
     "document", "signal",
+    # A Janitor run's report; None on every other run.
+    "janitor",
     # Additive telemetry: the per-phase wall-clock split the worker loop
     # measures (None on payloads from older workers — wire-compat).
     "timings",

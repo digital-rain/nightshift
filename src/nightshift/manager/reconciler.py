@@ -63,8 +63,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from nightshift import janitor, repos, schedules
 from nightshift import playlists as playlists_mod
-from nightshift import repos, schedules
 from nightshift.auto_import import (
     auto_import_repos,
     imported_brief_text,
@@ -1018,9 +1018,8 @@ class Reconciler:
         elif item.due_slot(now) is not None:
             # With a run still open this only completes a record a crash cut
             # short; otherwise fire() leaves the position where it is.
-            change = partial(
-                schedules.fire, self._tasks_root, tasks_rel, item.id, now
-            )
+            fire = janitor.fire if item.id == schedules.JANITOR_ID else schedules.fire
+            change = partial(fire, self._tasks_root, tasks_rel, item.id, now)
             message = f"nightshift: queue scheduled run of {item.id}"
         else:
             return
@@ -1051,7 +1050,10 @@ class Reconciler:
         reg = self._registry()
         pauses = await store.queue_pauses()
         candidates_by_queue: dict[str | None, list[TaskCandidate]] = {
-            q: build_candidates(self._tasks_root, q, default_model=self._cfg.default_model)
+            q: build_candidates(
+                self._tasks_root, q, default_model=self._cfg.default_model,
+                janitor_model=self._cfg.janitor_model,
+            )
             for q in self._all_queues()
             if queue_label(q) not in pauses
         }
@@ -1086,6 +1088,7 @@ class Reconciler:
             candidates_by_queue,
             available_models=available_models,
             available_mcps=available_mcps,
+            janitor_workers=await reg.janitor_workers(),
             dedication=dedication,
             online_workers=online_workers,
         )

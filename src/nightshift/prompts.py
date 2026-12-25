@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 from nightshift._paths import asset
 
@@ -163,6 +164,35 @@ def build_doc_prompt(
     header += _docs_header(doc_files)
     header += f"The OUTPUT_FILE variable is: {output_file}\n"
     return f"{header}\n{prompt_body}"
+
+
+def build_janitor_prompt(
+    block: dict[str, Any], *, files: dict[str, str], output_dir: str,
+    doc_files: list[dict] | None = None,
+) -> str:
+    """Build a Janitor run's prompt: what to review, the standing instructions
+    and the playlist's own, both from the work order, and the report format.
+
+    The format is this worker's own asset and not part of the instructions,
+    because the check of the report is this version's too."""
+    if block["survey"]:
+        asked = "The inventory is empty. Do a **survey**.\n"
+    else:
+        asked = "Review these rows of the inventory, and only these:\n\n"
+        for row in block["rows"]:
+            asked += f"- {row['kind']} `{row['name']}`"
+            asked += f" (last time: {row['note']})\n" if row.get("note") else "\n"
+        asked += f"\nReport at most {block['max_findings']} finding(s).\n"
+    extra = str(block.get("instructions") or "").strip()
+    parts = [
+        _artifact_header(files) + _docs_header(doc_files)
+        + f"The OUTPUT_DIR variable is: {output_dir}\n",
+        f"## This run\n\n{asked}",
+        str(block["prompt_text"]).strip() + "\n",
+        f"## Extra instructions for this playlist\n\n{extra}\n" if extra else "",
+        asset("prompts", "janitor-report.md").read_text(),
+    ]
+    return "\n".join(part for part in parts if part)
 
 
 def build_claude_argv(

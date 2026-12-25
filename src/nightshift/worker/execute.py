@@ -18,12 +18,15 @@ Outcomes (the unified :class:`nightshift.lifecycle.Outcome`):
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from nightshift import playlists, repos
+from nightshift import janitor, playlists, repos
 from nightshift.docs_resolve import DocumentUnavailable
-from nightshift.git import GitError
+from nightshift.git import GitError, GitRunner
 from nightshift.git.transport import prepare_worktree_base, publish_task_branch
 from nightshift.git.worktrees import has_commits as worktree_has_commits
 from nightshift.git.worktrees import setup_worktree, teardown_worktree
@@ -36,6 +39,7 @@ from nightshift.preflight import (
 )
 from nightshift.prompts import (
     build_doc_prompt,
+    build_janitor_prompt,
     build_prompt,
     extract_blocked_reason,
     extract_result_line,
@@ -179,10 +183,80 @@ def _finish_landable(
     )
 
 
-def _execute_doc_step(
+@dataclass(frozen=True)
+class _ReadOnlyRun:
+    """What differs between the runs that return a document instead of commits."""
+
+    what: str                 # names the run in log and error lines
+    files: dict[str, str]     # texts the agent gets beside its brief
+    output: str               # suffix of the output path; a directory if no "."
+    prompt: Callable[..., str]
+    # (output path, commit, signal) -> Outcome fields; ValueError if unusable.
+    read: Callable[[Path, str, str | None], dict[str, Any]]
+
+
+def _doc_step(task: str, workflow: dict[str, Any]) -> _ReadOnlyRun:
+    """A workflow doc step (spec §7.1): one markdown document."""
+    def prompt(*, task_file: str, files: dict[str, str], output: str, doc_files: Any) -> str:
+        return build_doc_prompt(
+            task,
+            prompt_asset=workflow["prompt"],
+            task_file=task_file,
+            artifact_files=files,
+            output_file=output,
+            prompt_text=workflow.get("prompt_text"),
+            doc_files=doc_files,
+        )
+
+    def read(path: Path, commit: str, signal: str | None) -> dict[str, Any]:
+        document = path.read_text(errors="replace") if path.is_file() else ""
+        if not document.strip():
+            raise ValueError("doc step produced no document")
+        line = f"doc step '{workflow.get('step', '')}' produced '{workflow.get('output', '')}'"
+        if signal:
+            line += f" (signal: {signal})"
+        return {"result_line": line, "document": document, "signal": signal}
+
+    return _ReadOnlyRun(
+        "doc step", workflow.get("artifacts") or {}, "output.md", prompt, read
+    )
+
+
+def _janitor_run(block: dict[str, Any]) -> _ReadOnlyRun:
+    """A Janitor run: a report and its findings, in a directory. It is checked
+    here as well as by the manager, so a mistake shows in this run's log."""
+    filed = "\n".join(
+        f"- [{item['state']}] {item['title']}"
+        + (f" ({', '.join(item['locations'])})" if item["locations"] else "")
+        for item in block["filed"]
+    )
+
+    def prompt(*, task_file: str, files: dict[str, str], output: str, doc_files: Any) -> str:
+        return build_janitor_prompt(
+            block, files=files, output_dir=output, doc_files=doc_files
+        )
+
+    def read(path: Path, commit: str, signal: str | None) -> dict[str, Any]:
+        report = {**janitor.read_report(path), "commit": commit}
+        janitor.check_report(report, block)
+        shutil.rmtree(path, ignore_errors=True)
+        found = len(report["findings"])
+        line = (
+            f"survey: {len(report['add'])} rows" if block["survey"]
+            else f"reviewed {', '.join(r['name'] for r in block['rows'])}: "
+            f"{found} finding{'' if found == 1 else 's'}"
+        )
+        return {"result_line": line, "janitor": report}
+
+    return _ReadOnlyRun(
+        "janitor run", {"filed": filed or "Nothing."}, "output", prompt, read
+    )
+
+
+def _execute_read_only(
     cfg: WorkerConfig,
     order: dict[str, Any],
-    workflow: dict[str, Any],
+    run: _ReadOnlyRun,
     *,
     repo: str,
     task: str,
@@ -198,43 +272,44 @@ def _execute_doc_step(
     fail: Callable[..., Outcome],
     on_session: Callable[[str], None] | None = None,
 ) -> Outcome:
-    """Run a workflow doc step (spec §7.1): a throwaway read-only worktree at
-    ``base_ref``, torn down **unconditionally**. The agent explores and writes
-    one markdown document to ``$OUTPUT_FILE``; nothing is validated, published,
-    or landed. Returns a completed Outcome carrying the document + any signal,
-    or a typed failure."""
+    """Run a workflow doc step or a Janitor run: a throwaway read-only worktree
+    at ``base_ref``, torn down **unconditionally**. The agent explores and writes
+    its result to the output path; nothing is validated, published, or landed.
+    Returns a completed Outcome carrying the result, or a typed failure."""
     from nightshift.backends import CONFIG_FAILED, LAUNCH_FAILED, WorkerSpec
 
     workspace = cfg.workspace
 
-    # Tool-capable backends only — a doc step needs an agent that explores a
+    # Tool-capable backends only — the run needs an agent that explores a
     # worktree and writes a file (spec §7.1). A tool-less backend is an
     # environment failure (RETRY_ELSEWHERE), not a burned attempt.
     if not getattr(backend, "tool_capable", False):
         return fail(
             FailureKind.BACKEND_UNAVAILABLE,
-            "doc step requires a tool-capable backend",
+            f"{run.what} requires a tool-capable backend",
         )
 
     on_phase("worker")
     scratch = materialize_brief(workspace, repo, task, order["body"], queue=queue)
-    wf_artifacts = workflow.get("artifacts") or {}
     artifact_files = {
         name: str(path)
         for name, path in materialize_artifacts(
-            workspace, repo, task, wf_artifacts, queue=queue
+            workspace, repo, task, run.files, queue=queue
         ).items()
     }
-    # The output file is a run-scratch sibling of the worktree (outside it).
+    # The output is a run-scratch sibling of the worktree (outside it).
     from nightshift.git.worktrees import queue_slug
 
     output_path = (
         workspace / ".worktrees" / repo
-        / f"task-local-{queue_slug(queue)}-{task}.output.md"
+        / f"task-local-{queue_slug(queue)}-{task}.{run.output}"
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        output_path.unlink()
+    if output_path.is_dir():
+        shutil.rmtree(output_path)
+    output_path.unlink(missing_ok=True)
+    if "." not in run.output:
+        output_path.mkdir()
 
     # Cut the worktree exactly as the code path does, but tear it down
     # unconditionally (no preserve flag on this path).
@@ -260,6 +335,7 @@ def _execute_doc_step(
         teardown_worktree(workspace, repo, task, queue=queue)
         return fail(FailureKind.DOCUMENT_UNAVAILABLE, str(exc))
 
+    commit = GitRunner(Path(wt_dir)).out("rev-parse", "HEAD") or ""
     captured: list[str] = []
 
     def capture_log(line: str) -> None:
@@ -267,14 +343,9 @@ def _execute_doc_step(
         on_log(line)
 
     try:
-        prompt = build_doc_prompt(
-            task,
-            prompt_asset=workflow["prompt"],
-            task_file=str(scratch),
-            artifact_files=artifact_files,
-            output_file=str(output_path),
-            prompt_text=workflow.get("prompt_text"),
-            doc_files=doc_files or None,
+        prompt = run.prompt(
+            task_file=str(scratch), files=artifact_files,
+            output=str(output_path), doc_files=doc_files or None,
         )
         env = worker_env(wt_dir)
         max_turns = config_blob.get("max_turns")
@@ -288,7 +359,7 @@ def _execute_doc_step(
             config=config_blob,
             timeout=cfg.model_timeout_seconds or None,
         )
-        on_log(f"  running doc step [{provider}] ({bare_model})...\n")
+        on_log(f"  running {run.what} [{provider}] ({bare_model})...\n")
         result = backend.run(spec, capture_log, lambda: None)
         if on_session and result.session_id:
             on_session(result.session_id)
@@ -334,10 +405,10 @@ def _execute_doc_step(
             )
 
         if result.returncode != 0:
-            reason = result.error or f"doc step [{provider}] exited {result.returncode}"
+            reason = result.error or f"{run.what} [{provider}] exited {result.returncode}"
             return Outcome(
                 status=RunStatus.ERROR,
-                result_line=reason.splitlines()[0][:120] if reason else "doc step failed",
+                result_line=reason.splitlines()[0][:120] if reason else f"{run.what} failed",
                 landable=False,
                 model=model,
                 backend=provider,
@@ -347,27 +418,17 @@ def _execute_doc_step(
                 **tele,
             )
 
-        document = output_path.read_text(errors="replace") if output_path.is_file() else ""
-        if not document.strip():
-            return fail(
-                FailureKind.WORKER_ERROR, "doc step produced no document",
-                line="doc step produced no document",
-            )
-
-        step_id = workflow.get("step", "")
-        output_name = workflow.get("output", "")
-        result_line = f"doc step '{step_id}' produced '{output_name}'"
-        if step_signal:
-            result_line += f" (signal: {step_signal})"
+        try:
+            fields = run.read(output_path, commit, step_signal)
+        except (ValueError, OSError) as exc:
+            return fail(FailureKind.WORKER_ERROR, str(exc)).model_copy(update=tele)
         return Outcome(
             status=RunStatus.COMPLETED,
-            result_line=result_line,
             landable=False,
             model=model,
             backend=provider,
-            document=document,
-            signal=step_signal,
             worktree=wt_path,
+            **fields,
             **tele,
         )
     finally:
@@ -472,9 +533,10 @@ def execute_work_order(
         )
 
     workflow = config_blob.get("workflow") or {}
-    if workflow.get("kind") == "doc":
-        return _execute_doc_step(
-            cfg, order, workflow,
+    sweep = config_blob.get("janitor")
+    if sweep or workflow.get("kind") == "doc":
+        return _execute_read_only(
+            cfg, order, _janitor_run(sweep) if sweep else _doc_step(task, workflow),
             repo=repo, task=task, queue=queue,
             model=model, provider=provider, backend=backend, bare_model=bare_model,
             wt_path=wt_path, config_blob=config_blob,

@@ -148,10 +148,16 @@
           <p id="schedules-empty" class="empty" hidden>No scheduled tasks. Add a task and set Repeat.</p>
         </div>
         <div id="queue-next-pane">
-        <h2 class="queue-upnext">UP NEXT <span id="queue-count" class="count"></span>
+        <h2 id="queue-head" class="queue-upnext">
+          <button id="queue-fold" type="button" class="section-fold" aria-expanded="true"
+                  aria-controls="queue-list">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+            UP NEXT <span id="queue-count" class="count"></span>
+          </button>
           <!-- Header controls, right-aligned as a pair: filter out the disabled
                rows, and switch between manual and priority order. -->
-          <div class="queue-upnext-actions">
+          <div id="queue-actions" class="queue-upnext-actions">
             <!-- Ships with the open eye (rows showing); `syncHideDisabledButton`
                  swaps in the crossed-out one once the filter is on. -->
             <button id="queue-hide-disabled" type="button" class="queue-icon-btn"
@@ -173,8 +179,30 @@
             </button>
           </div>
         </h2>
-        <ul id="queue" class="queue"></ul>
-        <p id="queue-empty" class="empty" hidden>No pending tasks.</p>
+        <div id="queue-list">
+          <ul id="queue" class="queue"></ul>
+          <p id="queue-empty" class="empty" hidden>No pending tasks.</p>
+        </div>
+        <section id="findings-section" class="findings-section" aria-label="Findings" hidden>
+          <h2 class="queue-upnext">
+            <button id="findings-fold" type="button" class="section-fold" aria-expanded="true"
+                    aria-controls="findings-list">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+              FINDINGS <span id="findings-count" class="count"></span>
+            </button>
+            <div id="findings-actions" class="queue-upnext-actions">
+              <button id="findings-promote" type="button" class="ghost-btn"
+                      title="Move to the end of UP NEXT">Promote all</button>
+              <button id="findings-remove" type="button" class="ghost-btn danger"
+                      title="Delete, and do not report again">Clear all</button>
+            </div>
+          </h2>
+          <div id="findings-list">
+            <ul id="findings" class="queue"></ul>
+            <p id="findings-empty" class="empty" hidden></p>
+          </div>
+        </section>
         </div>
       </section>
 
@@ -549,6 +577,8 @@
          page mounts. -->
     <script src="analytics.js"></script>
     <script src="schedules.js"></script>
+    <script src="findings.js"></script>
+    <script src="janitor.js"></script>
     <!-- The version skips copies cached from a manager started before it sent
          no-cache (68cfb57). Once every manager does, changes need no bump. -->
     <script src="app.js?v=3"></script>

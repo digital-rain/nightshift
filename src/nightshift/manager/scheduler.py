@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from nightshift import playlists, repos
+from nightshift import janitor, playlists, repos
 from nightshift.spawn_daily import load_queue_config, split_frontmatter, task_priority
 from nightshift.task_files import live_ordered_queue
 
@@ -107,6 +107,8 @@ class TaskCandidate:
     workflow: str | None = None
     workflow_step: str | None = None
     workflow_error: str | None = None
+    # A Janitor run: only a worker that knows how to do one may take it.
+    janitor: bool = False
 
     @property
     def label(self) -> str:
@@ -135,6 +137,7 @@ class WorkerFilter:
     priorities: list[int] | None = None
     models: list[str] | None = None
     mcps: list[str] | None = None
+    janitor: bool = False
 
     def _model_ok(self, cand: TaskCandidate) -> bool:
         if is_agnostic_model(cand.model):
@@ -166,6 +169,8 @@ class WorkerFilter:
         if not self._model_ok(cand):
             return False
         if not self._mcps_ok(cand):
+            return False
+        if cand.janitor and not self.janitor:
             return False
         return True
 
@@ -231,6 +236,7 @@ def build_candidates(
     queue: str | None,
     *,
     default_model: str = "auto",
+    janitor_model: str = "",
     workflow_resolver: WorkflowResolver | None = None,
 ) -> list[TaskCandidate]:
     """Read a queue's runnable tasks (in execution order) into candidates.
@@ -261,7 +267,11 @@ def build_candidates(
         except repos.RepoConfigError as err:
             repo_error = str(err)
 
-        model = _normalize_model(meta, default_model)
+        janitor_run = janitor.is_run(meta)
+        model = (
+            janitor_model or default_model if janitor_run
+            else _normalize_model(meta, default_model)
+        )
         workflow: str | None = None
         workflow_step: str | None = None
         workflow_error: str | None = None
@@ -290,6 +300,7 @@ def build_candidates(
                 workflow=workflow,
                 workflow_step=workflow_step,
                 workflow_error=workflow_error,
+                janitor=janitor_run,
             )
         )
     return out
@@ -374,6 +385,7 @@ def unroutable(
     *,
     available_models: set[str],
     available_mcps: set[str],
+    janitor_workers: dict[str, set[str]] | None = None,
     dedication: dict[str, list[str]] | None = None,
     online_workers: set[str] | None = None,
 ) -> list[tuple[TaskCandidate, str]]:
@@ -384,7 +396,9 @@ def unroutable(
 
     * its pinned model is advertised by no live worker, or
     * a connector it requires is advertised by no live worker, or
-    * its queue is dedicated to worker(s) that are all offline.
+    * its queue is dedicated to worker(s) that are all offline, or
+    * it is a Janitor run and no live worker supports those *and* offers its
+      model *and* may serve its queue (``janitor_workers``: id -> models).
 
     ``auto``/``max`` candidates are never unroutable on the model axis.
     """
@@ -410,6 +424,17 @@ def unroutable(
                     owners = dedication.get(cand.label)
                     if owners and not any(o in online for o in owners):
                         reason = _dedicated_offline_reason(cand.label, owners)
+            if reason is None and cand.janitor:
+                owners = (dedication or {}).get(cand.label)
+                if not any(
+                    (not owners or worker in owners)
+                    and (
+                        is_agnostic_model(cand.model)
+                        or cand.model.strip().lower() in {m.strip().lower() for m in models}
+                    )
+                    for worker, models in (janitor_workers or {}).items()
+                ):
+                    reason = _no_capable_worker_reason("feature", "janitor")
             if reason is not None:
                 out.append((cand, reason))
     return out

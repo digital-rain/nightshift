@@ -297,6 +297,8 @@ class Outcome(Telemetry):
     # wire stays byte-compatible (absent in JSON ⇒ None).
     document: str | None = None
     signal: str | None = None
+    # A Janitor run's report (see janitor.check_report); None on other runs.
+    janitor: dict[str, Any] | None = None
     # Cross-machine landing (transport B): the WIP ref the worker published its
     # validated branch to, and the branch tip SHA the manager re-verifies after
     # fetching. Both None when co-located (no rendezvous remote configured).
@@ -459,6 +461,7 @@ class SubmitPolicy:
     auto_resolve: bool = False            # cfg.auto_resolve
     pr_mode: bool = False                 # effective landing mode is PR
     no_change_ok: bool = False            # a run that changes nothing succeeded
+    janitor: bool = False                 # a Janitor run: record its report
     # Workflow step context (None on non-workflow submits). When set,
     # ``on_submit`` delegates to ``on_workflow_step``.
     workflow_step: WorkflowStepPolicy | None = None
@@ -565,6 +568,7 @@ class GitPhase(Enum):
     LAND = auto()           # landable branch: full land()
     ADOPT_CHECK = auto()    # nothing landable: cheap adopt-or-nothing detection
     HARVEST_SPLIT = auto()  # decomposition run: harvest subtask briefs
+    RECORD_JANITOR = auto()  # Janitor run: write its findings and inventory
 
 
 class LandKind(StrEnum):

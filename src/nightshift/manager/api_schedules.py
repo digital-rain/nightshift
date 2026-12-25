@@ -5,16 +5,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from nightshift import janitor, schedules
 from nightshift import playlists as playlists_mod
-from nightshift import schedules
 from nightshift.git.executor import ExecutorPool
 from nightshift.git.store import commit_tasks
 from nightshift.lifecycle import AttemptState, TaskHoldKind
@@ -31,6 +32,29 @@ class SchedulePreview(BaseModel):
 
 class ScheduleResume(BaseModel):
     delete_failed_run: bool = False
+
+
+@dataclass(frozen=True)
+class ScheduleOps:
+    """What the Janitor's endpoints share with these."""
+
+    # (queue, commit message, job(tasks_rel)) -> the job's result
+    write: Callable[[str | None, str, Callable[[str], Any]], Awaitable[Any]]
+    # (queue, schedule, delete its failed run?, commit message, job, check=)
+    # -> refusal
+    reopen: Callable[..., Awaitable[JSONResponse | None]]
+    # (queue, schedule, open runs) -> the schedule as the UI shows it
+    view: Callable[..., Awaitable[dict[str, Any]]]
+    # (queue, schedule, prefix) lets go of an open run whose hold starts so
+    release: Callable[[str | None, str, str], Awaitable[None]]
+
+
+def _not_janitor(schedule_id: str) -> None:
+    """Refuse the Janitor here, so its limit and settings cannot be bypassed."""
+    try:
+        schedules.refuse_janitor(schedule_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def rule_view(rule: schedules.Rule) -> dict[str, Any]:
@@ -85,7 +109,7 @@ def register_schedules_api(
     _emit: Callable[..., Awaitable[None]],
     _executors: ExecutorPool,
     _resolve_queue: Callable[[str | None], str | None],
-) -> None:
+) -> ScheduleOps:
     async def _write(queue: str | None, message: str, job: Callable[[str], Any]) -> Any:
         """Run ``job(tasks_rel)`` and its commit as one tasks-repo job."""
         tasks_rel = playlists_mod.tasks_rel(queue)
@@ -144,6 +168,10 @@ def register_schedules_api(
             "paused_by": item.paused_by,
             "error": item.error,
             "next": [schedules.stamp(s) for s in item.upcoming(now)],
+            "held": (
+                janitor.limit_reason(tasks_root, playlists_mod.tasks_rel(queue))
+                if item.id == schedules.JANITOR_ID and run is None else None
+            ),
             "clock_ahead": item.last_slot is not None and item.last_slot > now,
             "playlist_disabled": playlists_mod.is_disabled(tasks_root, queue),
             "open_run": None if run is None else {
@@ -160,6 +188,56 @@ def register_schedules_api(
                 for a in past
             ],
         }
+
+    async def _reopen(
+        queue: str | None, schedule_id: str, delete_failed_run: bool,
+        message: str, job: Callable[[str], Any],
+        check: Callable[[str], Any] = lambda _rel: None,
+    ) -> JSONResponse | None:
+        """Run ``job``, which makes the schedule active again. A failed run in
+        the way is deleted in the same commit if the operator said so; otherwise
+        this returns the refusal that asks them. ``check`` raises if ``job``
+        would fail: here, so its question comes first, and again in the job,
+        because the failed run must not be deleted for nothing."""
+        check(playlists_mod.tasks_rel(queue))
+        run = schedules.open_runs(
+            tasks_root, playlists_mod.tasks_rel(queue)
+        ).get(schedule_id)
+        if run is None or not await run_failed(_store(), queue, schedule_id, run):
+            await _write(queue, message, job)
+            return None
+        if not delete_failed_run:
+            return JSONResponse(
+                {"error": "its last run is still failed", "failed_run": run.task},
+                status_code=409,
+            )
+        # The failed flag stays on the brief during a retry, so check for one
+        # before deleting the brief from under its worker.
+        if await _is_live(queue, run):
+            return JSONResponse(
+                {"error": "its failed run is being retried; stop it or wait"},
+                status_code=409,
+            )
+
+        def work(tasks_rel: str) -> None:
+            check(tasks_rel)
+            delete_task(tasks_root, run.task, tasks_rel)
+            job(tasks_rel)
+
+        await _write(queue, message, work)
+        await _store().clear_task_state(queue, run.task, reset_progress=True)
+        return None
+
+    async def _release(queue: str | None, schedule_id: str, prefix: str) -> None:
+        run = schedules.open_runs(
+            tasks_root, playlists_mod.tasks_rel(queue)
+        ).get(schedule_id)
+        row = await _store().get_task_state(queue, run.task) if run else None
+        if (
+            run and row and row.get("state") == TaskHoldKind.BLOCKED
+            and (row.get("blocked_reason") or "").startswith(prefix)
+        ):
+            await _store().clear_task_state(queue, run.task, reset_progress=True)
 
     def _missing() -> JSONResponse:
         return JSONResponse({"error": "schedule not found"}, status_code=404)
@@ -204,7 +282,7 @@ def register_schedules_api(
             {**brief, "task": None, "disabled": not item.active, "timing": view}
         )
 
-    @app.delete("/api/schedules/{schedule_id}")
+    @app.delete("/api/schedules/{schedule_id}", dependencies=[Depends(_not_janitor)])
     async def delete_schedule(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -217,7 +295,7 @@ def register_schedules_api(
             return _missing()
         return JSONResponse({"deleted": True})
 
-    @app.post("/api/schedules/{schedule_id}/pause")
+    @app.post("/api/schedules/{schedule_id}/pause", dependencies=[Depends(_not_janitor)])
     async def pause_schedule(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -230,47 +308,23 @@ def register_schedules_api(
             return _missing()
         return JSONResponse({"active": False})
 
-    @app.post("/api/schedules/{schedule_id}/resume")
+    @app.post("/api/schedules/{schedule_id}/resume", dependencies=[Depends(_not_janitor)])
     async def resume_schedule(
         schedule_id: str, body: ScheduleResume | None = None,
         queue: str | None = None,
     ) -> JSONResponse:
-        target = _resolve_queue(queue)
-        run = schedules.open_runs(
-            tasks_root, playlists_mod.tasks_rel(target)
-        ).get(schedule_id)
-        failed = run is not None and await run_failed(
-            _store(), target, schedule_id, run
-        )
-        remove = bool(body and body.delete_failed_run)
-        if failed and not remove:
-            return JSONResponse(
-                {"error": "its last run is still failed", "failed_run": run.task},
-                status_code=409,
-            )
-
-        # The failed flag stays on the brief during a retry, so check for one
-        # before deleting the brief from under its worker.
-        if failed and await _is_live(target, run):
-            return JSONResponse(
-                {"error": "its failed run is being retried; stop it or wait"},
-                status_code=409,
-            )
-
-        def job(tasks_rel: str) -> None:
-            if failed:
-                delete_task(tasks_root, run.task, tasks_rel)
-            schedules.resume(tasks_root, tasks_rel, schedule_id)
-
         try:
-            await _write(target, f"nightshift: resume schedule {schedule_id}", job)
+            refused = await _reopen(
+                _resolve_queue(queue), schedule_id,
+                bool(body and body.delete_failed_run),
+                f"nightshift: resume schedule {schedule_id}",
+                lambda rel: schedules.resume(tasks_root, rel, schedule_id),
+            )
         except FileNotFoundError:
             return _missing()
-        if failed:
-            await _store().clear_task_state(target, run.task, reset_progress=True)
-        return JSONResponse({"active": True})
+        return refused or JSONResponse({"active": True})
 
-    @app.post("/api/schedules/{schedule_id}/run")
+    @app.post("/api/schedules/{schedule_id}/run", dependencies=[Depends(_not_janitor)])
     async def run_schedule(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -286,7 +340,7 @@ def register_schedules_api(
             return JSONResponse({"error": str(exc)}, status_code=409)
         return JSONResponse({"task": task})
 
-    @app.post("/api/schedules/{schedule_id}/reset-position")
+    @app.post("/api/schedules/{schedule_id}/reset-position", dependencies=[Depends(_not_janitor)])
     async def reset_position(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -300,3 +354,5 @@ def register_schedules_api(
         except FileNotFoundError:
             return _missing()
         return JSONResponse({"reset": True})
+
+    return ScheduleOps(write=_write, reopen=_reopen, view=_view, release=_release)

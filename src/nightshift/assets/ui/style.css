@@ -255,7 +255,7 @@ body {
    itself from its own chrome, not only from the Playlists screen. */
 .queue-play.paused { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
 .queue-play.paused:hover { color: var(--accent); border-color: var(--accent); }
-.queue-tabs { align-self: flex-start; margin: 0 0 12px; }
+.queue-tabs { flex: none; align-self: flex-start; margin: 0 0 12px; }
 .repeat-control { margin-top: 10px; }
 .schedule-row { cursor: pointer; }
 .schedule-main { flex: 1; min-width: 0; }
@@ -268,6 +268,33 @@ button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px
 /* The UP NEXT header's toggles (hide-disabled, sort) ride together at the right
    end of the title row. */
 .queue-upnext-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; }
+.queue-upnext-actions[hidden] { display: none; }
+/* UP NEXT and FINDINGS fold; the title is the toggle. */
+.section-fold {
+  display: inline-flex; align-items: center; gap: 6px; padding: 0;
+  background: none; border: none; color: inherit; font: inherit; cursor: pointer;
+}
+.section-fold:hover { color: var(--accent); }
+.section-fold svg { width: 16px; height: 16px; color: var(--text-dim); transition: transform 150ms ease; }
+.section-fold[aria-expanded="true"] svg { transform: rotate(90deg); }
+.findings-section { margin-top: 24px; }
+.findings-section .queue-upnext-actions { gap: 8px; }
+.ghost-btn:disabled { opacity: 0.45; cursor: default; }
+/* The playlist info page's Janitor section. */
+.janitor-section { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; padding-top: 16px; border-top: 1px solid var(--border); }
+.janitor-section .ctl-note { margin: 0; }
+.janitor-section .settings-row { align-items: center; }
+.janitor-section .ghost-btn { align-self: flex-start; }
+.janitor-numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.janitor-failure .ctl-note { color: var(--warn); }
+.janitor-question { padding: 10px 12px; border: 1px solid var(--warn); border-radius: 8px; }
+.janitor-question .settings-row { margin-top: 10px; }
+.inventory-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.inventory-row input { flex: 1; min-width: 0; }
+/* Where a dragged finding would land. */
+.drop-before { box-shadow: 0 -3px 0 -1px var(--accent); }
+.drop-after { box-shadow: 0 3px 0 -1px var(--accent); }
+.drop-end { outline: 1px dashed var(--accent); outline-offset: 4px; border-radius: 8px; }
 /* Toggles in line with the UP NEXT title: borderless icon buttons that light up
    (accent) while their filter/sort is active. */
 .queue-icon-btn {

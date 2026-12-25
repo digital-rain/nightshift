@@ -291,7 +291,7 @@ def _scan_inboxes(
             rule = str(meta["schedule"]) if "schedule" in meta else None
             error = None
             if rule is not None:
-                error = schedules.published_error(meta)
+                error = schedules.published_error(stem, meta)
             elif stem in scheduled:
                 error = (
                     f"a schedule named {stem!r} already exists; rename this brief, "

@@ -42,8 +42,8 @@ from typing import Any, assert_never
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 
+from nightshift import janitor, repos
 from nightshift import playlists as playlists_mod
-from nightshift import repos
 from nightshift.config.manager import ManagerConfig
 from nightshift.events import new_run_id
 from nightshift.git.executor import ExecutorPool
@@ -125,6 +125,7 @@ from nightshift.task_files import (
     write_artifact,
 )
 from nightshift.transitions import (
+    on_janitor_result,
     on_land_enqueued,
     on_land_result,
     on_split_result,
@@ -163,6 +164,18 @@ _DOCUMENT_MAX_BYTES = 256 * 1024
 # Absolute ceiling for any operator-configured document cap (under GitHub's
 # non-LFS blob limit).  Imported by docs_resolve for the effective-cap helper.
 DOCUMENT_CAP_CEILING_BYTES = 5 * 1024 * 1024
+
+
+def _refused(body: SubmitBody, reason: str) -> SubmitBody:
+    """The submit as a failed attempt, for a result that cannot be used."""
+    return body.model_copy(update={
+        "status": RunStatus.ERROR,
+        "failure_kind": FailureKind.WORKER_ERROR,
+        "failure_reason": reason,
+        "result_line": reason,
+        "document": None,
+        "janitor": None,
+    })
 
 
 def _build_workflow_step_policy(
@@ -321,6 +334,26 @@ def register_worker_api(
         delete_artifacts(tasks_root, task, tasks_rel)
         commit_tasks(tasks_root, f"nightshift: workflow reset {task}")
 
+    def _record_janitor_job(
+        queue: str | None, task: str, run_id: str,
+        block: dict[str, Any], report: janitor.Report,
+        still_owned: Callable[[], bool],
+    ) -> bool:
+        """Write a Janitor run's findings and inventory in one commit. It is safe
+        to repeat, so it runs before the attempt is marked finished. False, with
+        nothing written, if the attempt ended while this job waited its turn."""
+        if not still_owned():
+            return False
+        tasks_rel = playlists_mod.tasks_rel(queue)
+        janitor.record(
+            tasks_root, tasks_rel, run_id=run_id, task=task,
+            block=block, report=report, now=datetime.now(UTC),
+        )
+        commit_tasks(
+            tasks_root, f"nightshift: janitor report {task}", pathspecs=(tasks_rel,)
+        )
+        return True
+
     def _task_is_failed_in_frontmatter(queue: str | None, task: str) -> bool:
         """Check if a task is currently marked ``failed: true`` in frontmatter."""
         tasks_rel = playlists_mod.tasks_rel(queue)
@@ -412,6 +445,14 @@ def register_worker_api(
                     blocked_reason=exc.reason,
                 )
             return None
+        except (janitor.DamagedFile, janitor.OtherRepo) as exc:
+            # A damaged janitor file, or rows that describe another repo: nothing
+            # can be reviewed until the operator settles it.
+            with contextlib.suppress(Exception):
+                await store.set_task_state(
+                    queue, task, TaskHoldKind.BLOCKED, blocked_reason=str(exc),
+                )
+            return None
         # Persist a fresh ``docs_pin`` when resolution rewrote it. The pin
         # rides the same tasks-repo executor lane as the workflow cursor,
         # then is stripped from the order so the wire stays clean.
@@ -432,6 +473,10 @@ def register_worker_api(
             {k: v for k, v in wf_block.items() if k != "artifacts"}
             if wf_block else None
         )
+        # A Janitor run keeps what it was asked to review in the same column, so
+        # its report can be checked after a manager restart.
+        if "janitor" in order["config"]:
+            wf_persisted = janitor.persisted_block(order["config"]["janitor"])
         attempt = await store.create_attempt(
             run_id,
             task=task,
@@ -517,7 +562,7 @@ def register_worker_api(
         )
         cands = build_candidates(
             tasks_root, queue, default_model=cfg.default_model,
-            workflow_resolver=resolver,
+            janitor_model=cfg.janitor_model, workflow_resolver=resolver,
         )
         cand = next((c for c in cands if c.task == body.task), None)
         if cand is None or cand.workflow_error is not None:
@@ -600,7 +645,7 @@ def register_worker_api(
         candidates_by_queue = {
             q: build_candidates(
                 tasks_root, q, default_model=cfg.default_model,
-                workflow_resolver=workflow_resolver,
+                janitor_model=cfg.janitor_model, workflow_resolver=workflow_resolver,
             )
             for q in _all_queues()
             if queue_label(q) not in queue_pauses and queue_label(q) not in exclude
@@ -726,6 +771,7 @@ def register_worker_api(
             priorities=body.priorities,
             models=body.models,
             mcps=body.mcps,
+            janitor=body.janitor,
         )
         chosen = pick_next(
             candidates_by_queue,
@@ -827,13 +873,16 @@ def register_worker_api(
                 f"doc step document exceeds {_DOCUMENT_MAX_BYTES} bytes "
                 f"({len(body.document.encode('utf-8'))} bytes)"
             )
-            body = body.model_copy(update={
-                "status": RunStatus.ERROR,
-                "failure_kind": FailureKind.WORKER_ERROR,
-                "failure_reason": over,
-                "result_line": over,
-                "document": None,
-            })
+            body = _refused(body, over)
+        # A Janitor run's report is checked against what the run was asked to do,
+        # as stored on its attempt: the inventory may have changed since.
+        sweep = janitor.attempt_block(run.get("workflow"))
+        report: janitor.Report | None = None
+        if sweep is not None and body.status is RunStatus.COMPLETED:
+            try:
+                report = janitor.check_report(body.janitor, sweep)
+            except ValueError as exc:
+                body = _refused(body, str(exc))
         # An undeclared signal is honored by nobody — trace it (spec §7.3
         # "logged and ignored"); ``route()`` already falls through to ``next``.
         if (
@@ -866,6 +915,7 @@ def register_worker_api(
             no_change_ok=(
                 meta.get("kind") == RUN_KIND and meta.get("no_change") != "failure"
             ),
+            janitor=sweep is not None,
             workflow_step=workflow_step_policy,
         )
         ref = AttemptRef(id=run_id, queue=queue, task=body.task)
@@ -1004,6 +1054,36 @@ def register_worker_api(
                     if policy.workflow_step is not None
                     else on_split_result(ref, body, created)
                 )
+            case GitPhase.RECORD_JANITOR:
+                assert sweep is not None and report is not None
+                loop = asyncio.get_running_loop()
+
+                def still_owned() -> bool:
+                    # Runs on the executor's thread; the store lives on the loop.
+                    row = asyncio.run_coroutine_threadsafe(
+                        store.get_attempt(run_id), loop
+                    ).result(timeout=30)
+                    return (
+                        row is not None
+                        and row.get("state") == AttemptState.RUNNING
+                        and row.get("worker_id") == body.worker_id
+                    )
+
+                try:
+                    recorded = await _run_tasks_repo_job(_executors, tasks_repo, partial(
+                        _record_janitor_job, queue, body.task, run_id, sweep, report,
+                        still_owned,
+                    ))
+                    if not recorded:
+                        raise HTTPException(status_code=409, detail=_STALE_SUBMIT)
+                    t = on_janitor_result(ref, body, policy)
+                except (ValueError, OSError) as exc:
+                    # The Janitor's files are damaged, cannot be written, or went
+                    # with the playlist. Left to escape, the attempt would expire
+                    # and run again without ever counting as a failure.
+                    failed = on_submit(ref, _refused(body, str(exc)), policy)
+                    assert isinstance(failed, Transition)
+                    t = failed
             case GitPhase.ADOPT_CHECK:
                 # Nothing landable: the cheap adopt-or-nothing detection (never
                 # an origin sync or squash attempt). Its adopt path applies

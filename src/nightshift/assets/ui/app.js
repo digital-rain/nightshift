@@ -24,7 +24,7 @@ let pendingRenderReplay = false;
 
 document.addEventListener("pointerdown", (e) => {
   pointerDownInList = !!(e.target && e.target.closest &&
-    e.target.closest("#queue, #playlists, #now-body"));
+    e.target.closest("#queue, #findings, #playlists, #now-body"));
 }, true);
 
 function releasePointerHold() {
@@ -83,6 +83,9 @@ const state = {
   schedules: [],         // the focused queue's schedules (/api/schedules)
   queueTab: "next",      // Up Next screen: "next" (tasks) or "scheduled"
   detailSchedule: null,  // schedule id open in the detail pane
+  findings: noFindings(), // the focused queue's /api/findings payload
+  selectedFindings: new Set(), // selected finding names; empty while tasks are selected
+  detailFinding: null,   // { name, queue } of the finding open in the detail pane
   detailCreate: false,   // true when the detail pane is creating a new task (no file yet)
   createBrief: null,     // cached brief-shaped defaults (model options + flags) for create
   detailReturn: "now",   // view to return to when the detail pane's back is pressed
@@ -729,6 +732,7 @@ async function activatePlaylist(name, targetView = "now") {
   syncActivePlaylist(name);
   state.selectedTask = null;
   state.selectedTasks = new Set();
+  state.selectedFindings = new Set();
   document.body.classList.remove("has-detail");
   await Promise.all([loadQueue(), loadRuns(), refreshQueues()]);
   if (seq !== _activationSeq) return;
@@ -758,6 +762,7 @@ async function loadQueue() {
   // Blocked-task state is needed to display correct status for dispatched tasks.
   await loadBlocked();
   await loadSchedules();
+  await loadFindings();
   renderPlayFilter();
   // When the main queue is active it *is* the library, so keep that row's count
   // in step with the queue we just loaded.
@@ -2225,6 +2230,8 @@ function syncQueuePlayButton() {
 
 function renderQueue() {
   renderList("queue", renderQueueNow);
+  syncFold("next");
+  renderFindings();
 }
 function renderQueueNow() {
   const ul = $("queue");
@@ -2452,11 +2459,14 @@ function queueItemRow(item) {
     const badge = document.createElement("button");
     badge.type = "button";
     badge.className = "badge scheduled";
-    badge.textContent = "scheduled";
-    badge.title = `Open the schedule: ${item.schedule}`;
+    const janitor = item.schedule === JANITOR_ID;
+    badge.textContent = janitor ? "Janitor" : "scheduled";
+    badge.title = janitor ? "Open the Janitor's settings" : `Open the schedule: ${item.schedule}`;
     badge.addEventListener("click", (e) => { e.stopPropagation(); openScheduleDetail(item.schedule); });
     li.append(badge);
   }
+  if (item.found_by) li.append(smallBadge("found by Janitor", `Found by the run ${item.found_by}`));
+  if (item.needs_decision) li.append(decisionBadge());
   // No "disabled" badge here: the status display carries that state (see
   // `queueRowAside`), and one row shouldn't say it twice.
   if (item.quarantined) {
@@ -2509,6 +2519,7 @@ function queueItemRow(item) {
 // at once from the "…" menu. Selecting never opens the detail pane — that's the
 // menu's "Get info" (or option-click / Enter).
 function selectQueueTask(task, { extend = false } = {}) {
+  state.selectedFindings.clear();
   if (extend) {
     if (state.selectedTasks.has(task)) state.selectedTasks.delete(task);
     else state.selectedTasks.add(task);
@@ -2868,6 +2879,7 @@ function moveQueueSelection(delta) {
   let idx = tasks.indexOf(state.selectedTask);
   if (idx === -1) idx = delta > 0 ? -1 : 0;
   const task = tasks[Math.max(0, Math.min(tasks.length - 1, idx + delta))];
+  state.selectedFindings.clear();
   state.selectedTask = task;
   state.selectedTasks = new Set([task]);
   transport("select", { task });
@@ -2927,6 +2939,7 @@ function onGlobalKeydown(e) {
     return;
   }
   if (state.view !== "queue" && state.view !== "now") return;
+  if (findingsKeydown(e)) return;
   if (isDelete) {
     const targets = deleteTargets();
     if (!targets.length) return;
@@ -3581,8 +3594,9 @@ function historyRow(run, task) {
   if (task.schedule) {
     const stag = document.createElement("span");
     stag.className = "hrow-tag";
-    stag.textContent = "scheduled";
-    stag.title = `Created by the schedule ${task.schedule}`;
+    const janitor = task.schedule === JANITOR_ID;
+    stag.textContent = janitor ? "Janitor" : "scheduled";
+    stag.title = janitor ? "A Janitor run" : `Created by the schedule ${task.schedule}`;
     title.append(stag);
   }
   const meta = document.createElement("div");
@@ -4420,8 +4434,11 @@ function buildPlaylistInfoContent(info) {
   if (!isLibrary) {
     const descField = playlistInfoField("Description", info.description || "",
       "playlist-info-description", "one-sentence summary");
-    body.append(descField, playlistNotesField(info.notes || ""));
+    body.append(descField, markdownField("Notes", info.notes || "", "playlist-info-notes",
+      { rows: 6, placeholder: "free-form notes (markdown)" }));
   }
+
+  body.append(janitorSection(isLibrary ? null : info.name));
 
   const actions = document.createElement("div");
   actions.className = "detail-actions";
@@ -4472,11 +4489,11 @@ function ciMonitoringField(info) {
   return field;
 }
 
-// The playlist's free-form Notes field: an editable textarea with a
-// MARKDOWN | PREVIEW segmented control pinned to the label row, mirroring the
-// task-detail BRIEF editor. MARKDOWN shows the textarea (id `playlist-info-notes`,
-// read by savePlaylistInfo); PREVIEW renders the buffered markdown read-only.
-function playlistNotesField(value) {
+// A markdown field: an editable textarea with a MARKDOWN | PREVIEW segmented
+// control pinned to the label row, mirroring the task-detail BRIEF editor.
+// MARKDOWN shows the textarea (`id`, read by whoever saves it); PREVIEW renders
+// the buffered markdown read-only.
+function markdownField(label, value, id, { rows, placeholder = "" }) {
   const field = document.createElement("div");
   field.className = "detail-field";
 
@@ -4484,13 +4501,13 @@ function playlistNotesField(value) {
   head.className = "detail-field-label-row";
   const span = document.createElement("span");
   span.className = "detail-field-label";
-  span.textContent = "Notes";
+  span.textContent = label;
 
   const area = document.createElement("textarea");
-  area.id = "playlist-info-notes";
-  area.rows = 6;
+  area.id = id;
+  area.rows = rows;
   area.value = value || "";
-  area.placeholder = "free-form notes (markdown)";
+  area.placeholder = placeholder;
   area.className = "detail-brief-edit";
 
   const preview = document.createElement("div");
@@ -4499,7 +4516,7 @@ function playlistNotesField(value) {
   const seg = document.createElement("div");
   seg.className = "segmented brief-view-seg";
   seg.setAttribute("role", "group");
-  seg.setAttribute("aria-label", "Notes view");
+  seg.setAttribute("aria-label", `${label} view`);
   const setView = (view) => {
     const previewing = view === "preview";
     area.hidden = previewing;
@@ -4537,6 +4554,12 @@ async function savePlaylistInfo(info, errEl) {
   const newValidate = validateEl ? validateEl.value : "";
   if (!newName) {
     if (errEl) { errEl.textContent = "name is required"; errEl.hidden = false; }
+    return;
+  }
+  // First, because a rename moves the Janitor and a new repository turns it off.
+  const janitorError = await saveJanitorDraft();
+  if (janitorError) {
+    if (errEl) { errEl.textContent = janitorError; errEl.hidden = false; }
     return;
   }
 
@@ -5876,6 +5899,7 @@ function openDetailScreen(task) {
   if (!task) return;
   state.detailScreenTask = task;
   state.detailSchedule = null;
+  state.detailFinding = null;
   state.detailHistory = null;
   state.detailCreate = false;
   state.detailDraft = null;  // seeded once the brief loads in renderDetailScreen
@@ -5928,6 +5952,7 @@ function openHistoryDetail(run, rec) {
 function clearDetailState() {
   state.detailScreenTask = null;
   state.detailSchedule = null;
+  state.detailFinding = null;
   state.detailHistory = null;
   state.detailCreate = false;
   state.createBrief = null;
@@ -5946,6 +5971,7 @@ function renderDetailScreen() {
   if (state.detailHistory) { renderHistoryDetail(); return; }
   if (state.detailCreate) { renderCreateScreen(); return; }
   if (state.detailSchedule) { renderScheduleDetail(); return; }
+  if (state.detailFinding) { renderFindingDetail(); return; }
   const task = state.detailScreenTask;
   const body = $("detail-screen-body");
   if (!task || !body) return;
@@ -6069,6 +6095,8 @@ function renderHistoryDetail() {
     err.textContent = rec.error;
     body.append(err);
   }
+
+  if (rec.schedule === JANITOR_ID) body.append(janitorRunPanel(run, rec));
 
   // BRIEF — the original prose captured at task start (read-only). Older runs
   // predate brief capture, so fall back to an explicit note.
@@ -7635,6 +7663,7 @@ function wire() {
       });
     }
   }
+  wireFindings();
   $("queue-tab-next").addEventListener("click", () => setQueueTab("next"));
   $("queue-tab-scheduled").addEventListener("click", () => setQueueTab("scheduled"));
   // Queue Add dropdown: New task / Add from playlist.

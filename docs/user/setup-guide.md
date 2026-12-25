@@ -175,6 +175,18 @@ It then appears under *Scheduled* on that playlist's Up Next screen, and each ti
 If a run fails, the schedule pauses until that run succeeds or you re-activate it.
 If runs were missed, one run catches up.
 
+### 9. Review the code on a schedule
+
+Each playlist has a *Janitor*, which is off until you turn it on in the playlist's info page (Playlists → the playlist → *Get info*).
+Its first run lists what is worth reviewing in the repository. Each later run reviews the part that has waited longest and lands nothing.
+
+What it finds waits under *FINDINGS* on Up Next, and stays there until you act on it.
+*Promote* or drag a finding to UP NEXT to make it an ordinary task, or remove it, and the Janitor will not report it again.
+With *Auto-promote* on, findings go straight to UP NEXT. Those that need a decision from you arrive disabled.
+
+The schedule, the number of areas and findings per run and the inventory are on the same page.
+The model is *Janitor model* in Settings → Models, and changing it needs a manager restart.
+
 ## Add a second worker
 
 The point of a second worker is to run more tasks in parallel, or to compare backends/models head-to-head on the same queue. The manager treats each worker as independent and routes by the capabilities each one advertises.

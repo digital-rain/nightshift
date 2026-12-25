@@ -1015,6 +1015,10 @@ def list_queue(tasks_root: Path, tasks_rel: str = "main") -> list[dict]:
                 str(meta.get("schedule") or "") or None
                 if meta.get("kind") == "scheduled" else None
             ),
+            # Set on a promoted Janitor finding: the run that found it, and
+            # whether its brief opens with a question for the operator.
+            "found_by": str(meta.get("found_by") or "") or None,
+            "needs_decision": meta.get("needs_decision") is True,
             # Workflow badge (spec §9): the definition + engine-owned cursor.
             "workflow": str(meta.get("workflow") or "") or None,
             "workflow_step": str(meta.get("workflow_step") or "") or None,

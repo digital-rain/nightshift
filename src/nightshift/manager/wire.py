@@ -47,6 +47,8 @@ class PollBody(BaseModel):
     # whose required MCP set is a subset of ``mcps``.
     models: list[str] | None = None
     mcps: list[str] | None = None
+    # Sent by workers that know how to do a Janitor run.
+    janitor: bool = False
     exclude_queues: list[str] | None = None
 
 

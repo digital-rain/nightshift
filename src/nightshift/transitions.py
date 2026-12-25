@@ -12,6 +12,7 @@ HTTP; every policy input arrives via
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, assert_never
 
 from nightshift.lifecycle import (
@@ -360,6 +361,8 @@ def on_submit(
         case RunStatus.ERROR:
             return _error_transition(ref, outcome, policy)
         case RunStatus.COMPLETED:
+            if policy.janitor:
+                return GitPhase.RECORD_JANITOR
             if policy.split and not outcome.landable:
                 return GitPhase.HARVEST_SPLIT
             if outcome.landable:
@@ -469,6 +472,14 @@ def _no_change_transition(
             "no_changes": True, "quarantined": quarantined,
         },
     )
+
+
+def on_janitor_result(
+    ref: AttemptRef, outcome: Outcome, policy: SubmitPolicy
+) -> Transition:
+    """A Janitor run whose report is recorded. It never lands anything, so it
+    finishes as a run that rightly changed nothing."""
+    return _no_change_transition(ref, outcome, replace(policy, no_change_ok=True))
 
 
 def _landed_transition(

@@ -18,8 +18,8 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from nightshift import janitor, repos, schedules
 from nightshift import playlists as playlists_mod
-from nightshift import repos, schedules
 from nightshift.auto_import import (
     HOST_QUEUE_KEY,
     auto_import_repos,
@@ -108,7 +108,9 @@ def register_playlist_api(
     _queue_from_label: Callable[[str | None], str | None],
     _all_queues: Callable[[], list[str | None]],
     _queue_repo: Callable[[str | None], str | None],
+    _save_repo: Callable[[str | None, str | None], Awaitable[None]],
     _commit: Callable[[str], Awaitable[None]],
+    _tasks_job: Callable[[str, Callable[[], Any]], Awaitable[Any]],
 ) -> None:
     """Register the playlist and repo endpoints (see module docstring)."""
     @app.get("/api/playlists")
@@ -284,11 +286,7 @@ def register_playlist_api(
                 repo_value = normalize_repo(req.repository)
             except ValueError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
-            save_queue_config_value(
-                tasks_root, "repo", repo_value, playlists_mod.tasks_rel(current)
-            )
-            await _commit(f"nightshift: set repo {queue_label(current)}")
-            await _emit("queue_changed", queue=current, payload={"repo": repo_value})
+            await _save_repo(current, repo_value)
         # ``validate`` is the queue's validate command. A whitespace-only value
         # (or the empty-quote literals) normalizes to "" — a deliberate "disable
         # validation" signal that never falls back to the inherited default; any
@@ -347,11 +345,21 @@ def register_playlist_api(
         default repo to the discovered repo. The content-store repo is skipped.
         """
         repo_names = repos.known_repos(workspace)
-        result = playlists_mod.rescan_into_playlists(
-            tasks_root, repo_names, skip={tasks_repo}
+
+        def change() -> dict[str, Any]:
+            before = {q: _queue_repo(q) for q in _all_queues()}
+            found = playlists_mod.rescan_into_playlists(
+                tasks_root, repo_names, skip={tasks_repo}
+            )
+            # As in _save_repo: the inventory describes the old repo.
+            for name in found["configured"]:
+                if _queue_repo(name) != before.get(name):
+                    janitor.turn_off(tasks_root, playlists_mod.tasks_rel(name))
+            return found
+
+        result = await _tasks_job(
+            "nightshift: rescan workspace repos into playlists", change
         )
-        if result["created"] or result["configured"]:
-            await _commit("nightshift: rescan workspace repos into playlists")
         await _emit("queue_changed", payload=result)
         return JSONResponse(
             {**result, "playlists": playlists_mod.list_playlists(tasks_root)}

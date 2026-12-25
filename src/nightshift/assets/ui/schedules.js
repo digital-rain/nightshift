@@ -91,7 +91,7 @@ function repeatControl(brief, draft, rerender, locked) {
     const link = document.createElement("button");
     link.type = "button";
     link.className = "link-btn";
-    link.textContent = owner;
+    link.textContent = owner === JANITOR_ID ? "the Janitor" : owner;
     link.addEventListener("click", () => openScheduleDetail(owner));
     note.append(link, ". Changes here affect this run only.");
     wrap.append(note);
@@ -123,28 +123,42 @@ function repeatControl(brief, draft, rerender, locked) {
   }
   if (!isRepeating(draft)) return wrap;
 
-  const field = (tag, props, onInput) => {
-    const el = document.createElement(tag);
-    el.className = "ctl-select";
-    Object.assign(el, props, { disabled: locked });
-    el.addEventListener("change", () => { onInput(el.value); rerender(); });
-    return el;
-  };
-  const select = (label, options, value, onInput) => {
-    const el = field("select", { ariaLabel: label }, onInput);
-    for (const [val, text] of options) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = text;
-      el.append(opt);
-    }
-    el.value = value;
-    return el;
-  };
+  timingInputs(row, repeat, rerender, locked);
+  row.append(repeatSelect("If nothing changes",
+    [["success", "No changes is a success"], ["failure", "No changes is a failure"]],
+    repeat.no_change, (v) => { repeat.no_change = v; }, rerender, locked));
+  wrap.append(repeatNext(repeat));
+  return wrap;
+}
 
+function repeatField(tag, props, onInput, rerender, locked) {
+  const el = document.createElement(tag);
+  el.className = "ctl-select";
+  Object.assign(el, props, { disabled: locked });
+  el.addEventListener("change", () => { onInput(el.value); rerender(); });
+  return el;
+}
+
+function repeatSelect(label, options, value, onInput, rerender, locked) {
+  const el = repeatField("select", { ariaLabel: label }, onInput, rerender, locked);
+  for (const [val, text] of options) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = text;
+    el.append(opt);
+  }
+  el.value = value;
+  return el;
+}
+
+// The interval, or the days and time, and the zone.
+function timingInputs(row, repeat, rerender, locked) {
+  const field = (props, onInput) => repeatField("input", props, onInput, rerender, locked);
+  const select = (label, options, value, onInput) =>
+    repeatSelect(label, options, value, onInput, rerender, locked);
   if (repeat.mode === "every") {
     row.append(
-      field("input", { type: "number", min: 1, value: repeat.count, ariaLabel: "Interval" },
+      field({ type: "number", min: 1, value: repeat.count, ariaLabel: "Interval" },
         (v) => { repeat.count = Math.max(1, parseInt(v, 10) || 1); }),
       select("Unit", REPEAT_UNITS, repeat.unit, (v) => { repeat.unit = v; }),
     );
@@ -153,7 +167,7 @@ function repeatControl(brief, draft, rerender, locked) {
       repeat.month_day ? "month" : "week",
       (v) => { repeat.month_day = v === "month" ? 1 : null; }));
     if (repeat.month_day) {
-      row.append(field("input",
+      row.append(field(
         { type: "number", min: 1, max: 31, value: repeat.month_day, ariaLabel: "Day of the month" },
         (v) => { repeat.month_day = Math.min(31, Math.max(1, parseInt(v, 10) || 1)); }));
     } else {
@@ -166,27 +180,26 @@ function repeatControl(brief, draft, rerender, locked) {
         },
       ])));
     }
-    row.append(field("input", { type: "time", value: repeat.time, ariaLabel: "Time" },
+    row.append(field({ type: "time", value: repeat.time, ariaLabel: "Time" },
       (v) => { if (v) repeat.time = v; }));
   }
   const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
   const zoneList = [...new Set([repeat.timezone, defaultTimezone(), "UTC", ...zones])];
-  row.append(
-    select("Timezone", zoneList.map((z) => [z, z]), repeat.timezone, (v) => { repeat.timezone = v; }),
-    select("If nothing changes",
-      [["success", "No changes is a success"], ["failure", "No changes is a failure"]],
-      repeat.no_change, (v) => { repeat.no_change = v; }),
-  );
-
-  const next = document.createElement("div");
-  next.className = "ctl-note repeat-next";
-  wrap.append(next);
-  previewRepeat(draft).then((text) => { next.textContent = text; });
-  return wrap;
+  row.append(select("Timezone", zoneList.map((z) => [z, z]), repeat.timezone,
+    (v) => { repeat.timezone = v; }));
 }
 
-async function previewRepeat(draft) {
-  const { schedule, timezone } = repeatPayload(draft);
+// The line that lists the next slots, filled in when the server answers.
+function repeatNext(repeat) {
+  const next = document.createElement("div");
+  next.className = "ctl-note repeat-next";
+  previewRepeat(repeat).then((text) => { next.textContent = text; });
+  return next;
+}
+
+async function previewRepeat(repeat) {
+  const { timezone } = repeat;
+  const schedule = repeatRule(repeat);
   const { ok, data } = await sendJSON("/api/schedules/preview", "POST", { schedule, timezone });
   if (!ok) return (data && data.error) || "This timing isn't valid.";
   return `Next: ${data.next.map((s) => formatSlot(s, timezone)).join(" · ")}`;
@@ -233,7 +246,8 @@ function renderSchedules() {
   for (const item of state.schedules) ul.append(scheduleRow(item));
 }
 
-// One line on what the schedule is doing: [text, needs attention].
+// One line on what the schedule is doing: [text, needs attention]. `held` is the
+// Janitor's limit on open work.
 function scheduleState(item) {
   if (item.error) return [`Can't run: ${item.error}`, true];
   if (item.clock_ahead) return ["Its last run is dated in the future", true];
@@ -245,6 +259,7 @@ function scheduleState(item) {
   if (run && run.failed) return ["Last run failed", true];
   if (run && run.waiting === "running") return ["Running", false];
   if (run) return [`Waiting: ${run.waiting}`, false];
+  if (item.held) return [item.held, false];
   if (item.playlist_disabled) return ["Waiting: the playlist is disabled", false];
   return ["Active", false];
 }
@@ -294,7 +309,8 @@ function scheduleRow(item) {
   toggle.textContent = item.active ? "Pause" : "Re-activate";
   toggle.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (item.active) scheduleAction(item, "pause");
+    if (item.id === JANITOR_ID) toggleJanitor(item);
+    else if (item.active) scheduleAction(item, "pause");
     else resumeSchedule(item);
   });
   li.append(toggle);
@@ -314,10 +330,10 @@ function scheduleRow(item) {
 }
 
 function openScheduleMenu(anchor, item) {
-  closeRowMenu();
-  const menu = document.createElement("div");
-  menu.className = "row-menu";
-  menu.setAttribute("role", "menu");
+  if (item.id === JANITOR_ID) {
+    openActionMenu(anchor, janitorMenu(item));
+    return;
+  }
   const entries = [
     ["Run now", () => scheduleAction(item, "run")],
     ["Edit…", () => openScheduleDetail(item.id)],
@@ -328,6 +344,15 @@ function openScheduleMenu(anchor, item) {
   }
   if (item.clock_ahead) entries.push(["Reset position", () => scheduleAction(item, "reset-position")]);
   entries.push(["Delete…", () => deleteSchedule(item)]);
+  openActionMenu(anchor, entries);
+}
+
+// A row's "…" menu: `entries` are [label, action].
+function openActionMenu(anchor, entries) {
+  closeRowMenu();
+  const menu = document.createElement("div");
+  menu.className = "row-menu";
+  menu.setAttribute("role", "menu");
   for (const [label, act] of entries) {
     const b = document.createElement("button");
     b.className = "row-menu-item";
@@ -380,6 +405,10 @@ async function deleteSchedule(item) {
 // --------------------------------------------------------------------------
 
 function openScheduleDetail(id) {
+  if (id === JANITOR_ID) {
+    openJanitor(state.activePlaylist);
+    return;
+  }
   clearDetailState();
   state.detailSchedule = id;
   state.detailReturn = "queue";

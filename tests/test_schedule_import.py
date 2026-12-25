@@ -228,7 +228,7 @@ def test_a_leftover_schedule_line_does_not_stop_repeat(tmp_path: Path) -> None:
 def test_the_authors_guide_shows_only_what_the_importer_accepts() -> None:
     guide = (Path(__file__).parents[1] / "docs/specs/adding-tasks.md").read_text()
     examples = [split_frontmatter(e.split("```")[0])[0] for e in guide.split("```markdown\n")[1:]]
-    assert [schedules.published_error(m) for m in examples if "schedule" in m] == [None]
+    assert [schedules.published_error("example", m) for m in examples if "schedule" in m] == [None]
     table = guide.split("### The rule")[1].split("Times are")[0]
     forms = [line.split("`")[1] for line in table.splitlines() if line.startswith("| `")]
     assert len(forms) == 4

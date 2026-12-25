@@ -168,6 +168,7 @@ The manager sends them to each worker at checkin, so changing them here changes 
 | `default_model` | `auto` | Model a brief inherits when it sets no `model:`. |
 | `enhance_brief_model` | `anthropic/claude-sonnet-4-6` | Model for the enhance-on-create brief rewrite (a one-shot manager-side completion). |
 | `planner_model` | `""` | Default model for a workflow's `planner` role (spec §3.2). Empty falls through to `default_model`. A brief's `planner_model:` and the queue's `workflow_models.planner` override it. |
+| `janitor_model` | `""` | Model for Janitor runs. Empty falls through to `default_model`. |
 | `scheduled_models_allow` | (list) | Filter: only auto-schedule tasks pinned to these provider-qualified model ids (e.g. `claude-code/claude-sonnet-4-6`). The UI model dropdown is populated from live worker registrations, not this list. |
 | `max_per_day` | `200` | Dispatch cap (daily-queue path). |
 | `max_concurrent_queues` | `2` | Max queues served concurrently. |
@@ -217,6 +218,7 @@ Governs the by-reference delivery of `docs:` / `attachments:` (see [Task documen
 | `NIGHTSHIFT_DEFAULT_MODEL` | `default_model` |
 | `NIGHTSHIFT_ENHANCE_MODEL` | `enhance_brief_model` |
 | `NIGHTSHIFT_PLANNER_MODEL` | `planner_model` |
+| `NIGHTSHIFT_JANITOR_MODEL` | `janitor_model` |
 | `NIGHTSHIFT_TASKS_REPO` | `tasks_repo` |
 | `NIGHTSHIFT_WIP_REF_PREFIX` | `wip_ref_prefix` |
 | `NIGHTSHIFT_QUARANTINE_THRESHOLD` | `quarantine_threshold` |

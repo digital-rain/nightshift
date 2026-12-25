@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from nightshift import janitor
 from nightshift import playlists as playlists_mod
 from nightshift.config.manager import ManagerConfig
 from nightshift.docs_resolve import (
@@ -236,6 +237,16 @@ def build_work_order(
                 config_blob["split"] = True
             # The step's max_turns overrides the inherited blob value.
             config_blob["max_turns"] = step_max_turns(step, config_blob["max_turns"])
+
+    # Janitor run: the manager picks what to review and says what is already
+    # filed. The standing instructions ride along, like a workflow prompt, so an
+    # operator's copy reaches every worker.
+    if janitor.is_run(meta):
+        config_blob["model"] = cfg.janitor_model or cfg.default_model
+        config_blob["janitor"] = janitor.work_block(
+            tasks_root, tasks_rel, repo,
+            resolve_prompt_text(workspace, "janitor.md") or "",
+        )
 
     # Docs resolution pass (spec §3.1 / plan phase 2). A task with neither
     # ``docs:`` nor ``attachments:`` in frontmatter must produce a work order

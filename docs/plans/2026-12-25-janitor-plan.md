@@ -1,5 +1,5 @@
 ---
-status: draft
+status: validating
 date: 2026-12-25
 ---
 
@@ -36,6 +36,17 @@ What was not checked:
 - **A run by a real agent.** The tests replace the agent with a script that writes a report. Whether a model follows the standing instructions well is known only after the first real run.
 - A worker on a second machine. The tests use two worker identities on one host.
 - In a browser: the failed-run notice with *Resume*, the History panel of a Janitor run, and the Stats card. Each has an automated test.
+
+## What changed from the patches
+
+The reviews of Tasks 2 and 3 found faults in the patches, so the code on `main` differs from them:
+
+- Turning the Janitor off works after a failed run, and *Resume* cannot turn it on.
+- *Rescan* turns the Janitor off when it changes a playlist's repository.
+- After a repository change, a waiting run is held until the operator settles the inventory, and the report of a run in progress is refused.
+- An inventory of the wrong form holds only the Janitor's run. Before, it stopped every worker poll that reached it.
+- The recording job checks again that the attempt is still running, and writes nothing if the inventory cannot be updated.
+- A refused switch-on no longer deletes the failed run.
 
 ## Global constraints
 

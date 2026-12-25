@@ -94,6 +94,8 @@ ANALYTICS_RUN_KEYS = (
     # See RUN_VIEW_KEYS above: the brief's `kind:` frontmatter, carried onto
     # the attempt, split out by the Stats CI-resolution card.
     "kind",
+    # The schedule that created the run; Stats counts the Janitor's separately.
+    "schedule",
 )
 
 

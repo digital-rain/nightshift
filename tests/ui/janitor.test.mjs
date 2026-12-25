@@ -1,0 +1,206 @@
+// Headless test for the Janitor's settings (janitor.js) and the timing inputs it
+// shares with the task form (schedules.js).
+//
+// Loads the REAL modules against a small DOM shim and stubbed app globals.
+
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
+import assert from "node:assert/strict";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const ui = (name) => readFileSync(resolve(here, "../../src/nightshift/assets/ui", name), "utf8");
+
+class Node {
+  constructor(tag = "div") {
+    Object.assign(this, { tag, children: [], dataset: {}, attrs: {}, on: {}, className: "", textContent: "", isConnected: true });
+    this.classList = { add() {}, contains: () => false, toggle() {} };
+  }
+  set innerHTML(v) { this.children = []; }
+  append(...kids) { this.children.push(...kids); }
+  addEventListener(type, fn) { this.on[type] = fn; }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  querySelector() { return new Node(); }
+  scrollIntoView() { this.scrolled = true; }
+}
+const all = (n) => [n, ...(n.children || []).flatMap(all)];
+const textOf = (n) => all(n).map((x) => x.textContent).filter(Boolean).join(" ");
+const button = (n, text) => all(n).find((x) => x.tag === "button" && x.textContent === text);
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
+const janitorState = (more = {}) => ({
+  on: true, unavailable: null, repo: "shop",
+  timing: {
+    schedule: "daily at 02:00", timezone: "UTC", active: true, paused_reason: null, paused_by: null,
+    rule: { mode: "at", time: "02:00", days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], month_day: null },
+    next: ["2026-12-26T02:00:00Z"], open_run: null, runs: [],
+  },
+  settings: { areas_per_run: 1, max_findings: 3, max_open: 20, auto_promote: false, finding_priority: null, instructions: "" },
+  limits: { areas_per_run: [1, 5], max_findings: [1, 10], max_open: [1, 100] },
+  inventory: { repo: "shop", rows: [] }, pace: null, open: { findings: 0, queued: 0 }, removed: 0, last_run: null,
+  ...more,
+});
+
+// `answers` are given to the changes sent, in order; the last one repeats.
+function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
+  const calls = [], asked = [], alerts = [], opened = [];
+  const globals = {
+    state: { activePlaylist: "side" },
+    LIBRARY_QUEUE: "__library__",
+    document: { createElement: (t) => new Node(t), createDocumentFragment: () => new Node("frag") },
+    getJSON: async () => data,
+    sendJSON: async (url, method, body) => {
+      if (url === "/api/schedules/preview") return { ok: true, data: { next: [] } };
+      calls.push([method, url, body]);
+      return answers.length > 1 ? answers.shift() : answers[0];
+    },
+    confirm: (q) => { asked.push(q); return yes; },
+    alert: (m) => alerts.push(m),
+    openPlaylistInfo: (name) => opened.push(name),
+    openTaskIn: (...a) => opened.push(a),
+    loadQueue: async () => {},
+    formatWhen: () => "2h ago",
+    metaGrid: (pairs) => { const n = new Node(); n.textContent = pairs.flat().join(" "); return n; },
+    markdownField: () => new Node(),
+    smallBadge: () => new Node(),
+    expando: () => ({ panel: new Node(), body: new Node() }),
+    labeledSegment: (_l, aria, locked, rerender, options) => {
+      const seg = new Node();
+      for (const [text, get, set] of options) {
+        const b = new Node("button");
+        b.textContent = text;
+        b.disabled = locked;
+        b.pick = () => { set(!get()); if (rerender) rerender(); };
+        seg.append(b);
+      }
+      return Object.assign(seg, { aria });
+    },
+    JANITOR_ID: "_janitor",
+    namedQueue: (q) => `?queue=${q || ""}`,
+  };
+  const api = new Function(...Object.keys(globals), `${ui("schedules.js")}
+    ${ui("janitor.js")}
+    return { janitorSection, janitorPace, saveJanitorDraft, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
+      page: () => janitorPage };`)(...Object.values(globals));
+  return { api, calls, asked, alerts, opened };
+}
+async function open(data, options, queue = "side") {
+  const h = harness(data, options);
+  const section = h.api.janitorSection(queue);
+  await settle();
+  const pick = (aria, text) => all(section).find((n) => n.aria === aria).children.find((b) => b.textContent === text);
+  return { ...h, section, pick };
+}
+
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+
+test("the pace is stated in the spec's words", () => {
+  const { janitorPace } = harness(janitorState()).api;
+  const pace = (areas, runs_per_day, days) =>
+    janitorPace({ inventory: { rows: Array(areas).fill({}) }, pace: { runs_per_day, days } });
+  assert.equal(pace(29, 4, 7.25), "29 areas, 4 runs a day: a full pass takes about 7 days");
+  assert.equal(pace(1, 1, 1), "1 area, 1 run a day: a full pass takes about 1 day");
+  assert.equal(pace(3, 0.5, 6), "3 areas, a run every 2 days: a full pass takes about 6 days");
+  assert.match(pace(0, 1, 0), /first run surveys/);
+});
+
+test("the switch is disabled, with the reason, when there is no repository", async () => {
+  const h = await open(janitorState({ on: false, unavailable: "This playlist has no repository." }));
+  assert.equal(h.pick("Janitor", "On").disabled, true);
+  assert.match(textOf(h.section), /This playlist has no repository\./);
+});
+
+test("Save sends only what changed", async () => {
+  const h = await open(janitorState());
+  assert.equal(await h.api.saveJanitorDraft(), null);
+  assert.deepEqual(h.calls, []);
+  Object.assign(h.api.page().draft, { max_findings: 5, finding_priority: 0 });
+  h.api.page().draft.repeat.time = "04:30";
+  await h.api.saveJanitorDraft();
+  assert.deepEqual(h.calls, [["PUT", "/api/janitor?queue=side",
+    { max_findings: 5, finding_priority: 0, schedule: "daily at 04:30" }]]);
+});
+
+test("a refused save returns the reason", async () => {
+  const h = await open(janitorState(), { answers: [{ ok: false, data: { error: "too many" } }] });
+  h.api.page().draft.max_open = 7;
+  assert.equal(await h.api.saveJanitorDraft(), "too many");
+  assert.equal(h.api.page().draft.max_open, 7, "the draft is kept");
+});
+
+test("the switch saves the draft before it acts", async () => {
+  const h = await open(janitorState({ on: false }));
+  h.api.page().draft.areas_per_run = 2;
+  h.pick("Janitor", "On").pick();
+  await settle();
+  assert.deepEqual(h.calls.map((c) => c[2]), [{ areas_per_run: 2 }, { on: true }]);
+});
+
+test("the auto-promote switch states how many findings it promotes", async () => {
+  const text = async (more) => textOf((await open(janitorState(more))).section);
+  assert.match(await text({ open: { findings: 4 } }), /Also promotes the 4 findings waiting now\./);
+  assert.match(await text({ open: { findings: 1 } }), /Also promotes the finding waiting now\./);
+  assert.doesNotMatch(await text(), /Also promotes/);
+});
+
+test("a failure links to the run and offers Resume, which asks before deleting it", async () => {
+  const failed = janitorState();
+  Object.assign(failed.timing, { active: false, paused_reason: "run failed", paused_by: "_janitor-run-1" });
+  const h = await open(failed, {
+    answers: [{ ok: false, data: { error: "x", failed_run: "_janitor-run-1" } }, { ok: true, data: janitorState() }],
+  });
+  await button(h.section, "Open the failed run").on.click();
+  assert.deepEqual(h.opened, [["_janitor-run-1", "side"]]);
+  await button(h.section, "Resume").on.click();
+  assert.match(h.asked[0], /still failed\. Delete it/);
+  assert.deepEqual(h.calls, [
+    ["POST", "/api/janitor/resume?queue=side", {}],
+    ["POST", "/api/janitor/resume?queue=side", { delete_failed_run: true }],
+  ]);
+  assert.equal(button(h.section, "Resume"), undefined);
+});
+
+test("another repository's inventory is asked about, then settled", async () => {
+  const h = await open(janitorState({ on: false }), {
+    answers: [{ ok: false, data: { error: "x", inventory_repo: "old" } }, { ok: true, data: janitorState() }],
+  });
+  h.pick("Janitor", "On").pick();
+  await settle();
+  assert.match(textOf(h.section), /The inventory describes old, but this playlist now uses shop\./);
+  await button(h.section, "Start a new inventory").on.click();
+  assert.deepEqual(h.calls[1][2], { on: true, new_inventory: true });
+  assert.doesNotMatch(textOf(h.section), /describes old/);
+});
+
+test("the Scheduled tab's row uses the Janitor's own endpoints", async () => {
+  const h = harness(janitorState());
+  await h.api.toggleJanitor({ active: true });
+  await h.api.toggleJanitor({ active: false, paused_reason: "operator" });
+  await h.api.toggleJanitor({ active: false, paused_reason: "run failed" });
+  assert.deepEqual(h.calls, [
+    ["PUT", "/api/janitor?queue=side", { on: false }],
+    ["PUT", "/api/janitor?queue=side", { on: true }],
+    ["POST", "/api/janitor/resume?queue=side", {}],
+  ]);
+  const labels = (item) => h.api.janitorMenu(item).map(([label]) => label);
+  assert.deepEqual(labels({ active: true }), ["Run now", "Edit…"]);
+  assert.deepEqual(labels({ active: false, paused_reason: "run failed" }), ["Run now", "Edit…", "Keep paused"]);
+});
+
+test("opening the Janitor's schedule leads to its section on the info page", async () => {
+  const h = harness(janitorState());
+  h.api.openScheduleDetail("_janitor");
+  assert.deepEqual(h.opened, ["side"]);
+  const section = h.api.janitorSection("side");
+  await settle();
+  assert.equal(section.scrolled, true);
+  h.api.openJanitor(null);
+  assert.equal(h.opened[1], "__library__");
+});
+
+for (const [name, fn] of tests) {
+  await fn();
+  console.log(`ok - ${name}`);
+}
+console.log(`\n${tests.length} passing`);
