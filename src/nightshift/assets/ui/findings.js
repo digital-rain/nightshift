@@ -116,7 +116,29 @@ function renderFindingsNow() {
   $("findings-promote").textContent = n ? `Promote (${n})` : "Promote all";
   $("findings-remove").textContent = n ? `Remove (${n})` : "Clear all";
   $("findings-promote").disabled = $("findings-remove").disabled = !findings.length;
+  syncRunButton(state.findings.timing);
   syncFold("findings");
+}
+
+// Run now, or what the run that is already in the queue is doing.
+function syncRunButton(timing) {
+  const button = $("findings-run");
+  const run = timing && timing.open_run;
+  button.hidden = !timing;
+  button.disabled = !!run && !run.failed;
+  button.textContent = !run || run.failed ? "Run now"
+    : run.waiting === "running" ? "Running…" : "Run queued";
+  button.title = run ? scheduleState(timing)[0] : "Start a Janitor run now";
+}
+
+async function runJanitorNow() {
+  const queue = state.activePlaylist;
+  const { open_run: run } = state.findings.timing;
+  // A failed run is in the way: its page section has Resume.
+  if (run && run.failed) { openJanitor(queue); return; }
+  $("findings-run").disabled = true;
+  await sendJanitor(queue, "POST", "/run", {});
+  await loadQueue();
 }
 
 // What an empty section says: the last run, the next one, and where findings go.
@@ -309,6 +331,7 @@ function acceptFindings(el, spotOf, onDrop) {
 function wireFindings() {
   $("queue-fold").addEventListener("click", () => toggleFold("next"));
   $("findings-fold").addEventListener("click", () => toggleFold("findings"));
+  $("findings-run").addEventListener("click", runJanitorNow);
   $("findings-promote").addEventListener("click", () => promoteFindings(findingTargets()));
   $("findings-remove").addEventListener("click", () => removeFindings(findingTargets()));
   acceptFindings($("findings"), (e) => dropSpot(e, "finding"), (moved, spot) => {

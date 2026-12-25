@@ -232,6 +232,21 @@ test("Stats counts Janitor runs apart from tasks", async () => {
   assert.equal(words(both), words(tasksOnly));
 });
 
+test("Run now says what an open run is doing, and is hidden without a Janitor", () => {
+  const { api, state, $ } = harness(["a"]);
+  const shown = (timing) => {
+    state.findings.timing = timing;
+    api.renderFindings();
+    const b = $("findings-run");
+    return [b.hidden, b.disabled, b.textContent];
+  };
+  assert.deepEqual(shown(null).slice(0, 1), [true]);
+  assert.deepEqual(shown({ open_run: null }), [false, false, "Run now"]);
+  assert.deepEqual(shown({ open_run: { waiting: "running" } }), [false, true, "Running…"]);
+  assert.deepEqual(shown({ open_run: { waiting: "next in line" } }), [false, true, "Run queued"]);
+  assert.deepEqual(shown({ open_run: { failed: true } }), [false, false, "Run now"]);
+});
+
 for (const [name, fn] of tests) {
   await fn();
   console.log(`ok - ${name}`);

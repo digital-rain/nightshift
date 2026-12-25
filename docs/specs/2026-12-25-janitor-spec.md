@@ -315,6 +315,7 @@ The page has two collapsible sections, UP NEXT and FINDINGS.
 
 - Rows look and select like task rows: click, shift-click, and the "…" menu with *Open*, *Promote* and *Remove*.
 - With rows selected, the header shows *Promote (n)* and *Remove (n)*. Otherwise it shows *Promote all* and *Clear all*.
+- Beside them, *Run now* starts a run; while one is in the queue it says so instead.
 - Only one section has a selection at a time, so Delete never acts on both.
 - Dragging within the section reorders it. Dragging a selected row moves the whole selection.
 - Dropping on the collapsed UP NEXT header adds to the end.
