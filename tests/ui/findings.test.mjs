@@ -62,12 +62,14 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
     confirm: (q) => { asked.push(q); return yes; },
     alert: (m) => alerts.push(m),
     getJSON: async (url) => pages[url],
+    activatePlaylist: async (name, view) => { state.activePlaylist = name; state.view = view; },
+    openTaskDetail: async () => { state.view = "detail"; state.detailReturn = "now"; },
     expando: () => { const panel = new Node(); return { panel, body: panel }; },
     metaGrid: (pairs) => Object.assign(new Node(), { textContent: pairs.flat().join(" ") }),
   };
   const api = new Function(...Object.keys(globals), "dragTask", `${ui("findings.js")}
     return { namedQueue, renderFindings, syncFold, toggleFold, selectFinding, findingTargets, findingsKeydown,
-      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel };`)(...Object.values(globals), null);
+      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn };`)(...Object.values(globals), null);
   return { $, state, api, calls, asked, alerts, store };
 }
 
@@ -245,6 +247,19 @@ test("Run now says what an open run is doing, and is hidden without a Janitor", 
   assert.deepEqual(shown({ open_run: { waiting: "running" } }), [false, true, "Running…"]);
   assert.deepEqual(shown({ open_run: { waiting: "next in line" } }), [false, true, "Run queued"]);
   assert.deepEqual(shown({ open_run: { failed: true } }), [false, false, "Run now"]);
+});
+
+test("a task opened by a link goes back to the page the link was on", async () => {
+  const { api, state } = harness([]);
+  for (const queue of [null, "other"]) { // the queue in view, and one that needs switching to
+    Object.assign(state, { view: "playlist-info", activePlaylist: null });
+    await api.openTaskIn("t", queue);
+    assert.equal(state.detailReturn, "playlist-info");
+  }
+  // From a run's page: where that page would have gone back to.
+  Object.assign(state, { view: "detail", detailReturn: "history" });
+  await api.openTaskIn("t", state.activePlaylist);
+  assert.equal(state.detailReturn, "history");
 });
 
 for (const [name, fn] of tests) {

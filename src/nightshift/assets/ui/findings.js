@@ -351,7 +351,7 @@ function wireFindings() {
 // ----- the page opened on a finding ----------------------------------------
 
 function openFinding(name, queue = state.activePlaylist) {
-  const back = state.view === "detail" ? state.detailReturn : state.view;
+  const back = pageBehind();
   clearDetailState();
   state.detailFinding = { name, queue };
   state.detailReturn = back;
@@ -470,8 +470,15 @@ function janitorRunPanel(run, rec) {
   return panel;
 }
 
-// Open a task of another playlist, which needs that playlist focused.
+// Where back goes from a page opened here: a page opened from another task's
+// page goes where that one would have.
+const pageBehind = () => (state.view === "detail" ? state.detailReturn : state.view);
+
+// Open a task of another playlist, which needs that playlist focused. Its back
+// arrow returns to the page the link was on.
 async function openTaskIn(task, queue) {
+  const back = pageBehind();
   if (state.activePlaylist !== queue) await activatePlaylist(queue, "queue");
   await openTaskDetail(task);
+  if (state.view === "detail") state.detailReturn = back;
 }
