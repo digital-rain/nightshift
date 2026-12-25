@@ -37,6 +37,8 @@ split: false
   Exception: a goal loop captured via the `until` skill sets `loop: true` — the brief carries the done-check, budget, and state-note path, and re-queues until the worker marks it complete.
 - Omit `model` — the runner falls back to its configured default; add one only when the user explicitly asks.
 - `split: true` (with a short body) when the runner should decompose the work into subtasks instead of implementing directly — use it when the right decomposition will only emerge during implementation.
+- For a task that repeats or runs at set times, or to change one already added, read [`docs/specs/adding-tasks.md`](../../../docs/specs/adding-tasks.md) first.
+  It gives the `schedule` and `timezone` lines, and an update reuses the existing name instead of taking a `-2` suffix.
 
 ## Decomposing a request
 
