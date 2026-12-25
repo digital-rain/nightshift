@@ -908,6 +908,7 @@ button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px
    states, so a disabled row reads as held rather than queued. */
 .status.skipped, .status.stopped, .status.disabled { background: var(--bg-sunken); color: var(--text-dim); }
 .status.paused { background: rgba(230, 192, 104, 0.16); color: var(--warn); }
+.status.expired { background: rgba(230, 192, 104, 0.16); color: var(--warn); }
 .status.aborted { background: rgba(230, 192, 104, 0.16); color: var(--warn); }
 .status.quarantined { background: rgba(230, 172, 64, 0.16); color: #e6ac40; }
 

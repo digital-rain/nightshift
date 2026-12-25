@@ -278,6 +278,7 @@ class NightshiftStore(Protocol):
     ) -> None: ...
     async def get_task_state(self, queue: str | None, task: str) -> dict[str, Any] | None: ...
     async def list_blocked(self) -> list[dict[str, Any]]: ...
+    async def expired_attempts(self, queue: str | None) -> list[dict[str, Any]]: ...
     async def tasks_in_state(self, state: str) -> list[dict[str, Any]]: ...
     async def retryable_tasks(self, queue: str | None) -> list[dict[str, Any]]: ...
     async def clear_task_state(
@@ -752,6 +753,29 @@ class SqlStoreBase:
                 "FROM nightshift.tasks WHERE state = 'blocked'"
             )
         return [dict(r) for r in rows]
+
+    async def expired_attempts(self, queue: str | None) -> list[dict[str, Any]]:
+        """The queue's tasks whose latest attempt expired, as attempt rows.
+
+        A later attempt supersedes the expiry, and so does the operator setting
+        the task to Ready, which is recorded as a ``task_released`` event
+        carrying the expired attempt's id."""
+        async with self._connection() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT a.* FROM nightshift.attempts a
+                WHERE a.queue = $1 AND a.state = 'expired'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM nightshift.attempts b
+                    WHERE b.queue = a.queue AND b.task = a.task
+                      AND b.started_at > a.started_at)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM nightshift.events e
+                    WHERE e.run_id = a.id AND e.kind = 'task_released')
+                """,
+                _qkey(queue),
+            )
+        return [_attempt_row(r) for r in rows]
 
     async def tasks_in_state(self, state: str) -> list[dict[str, Any]]:
         async with self._connection() as conn:

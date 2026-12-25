@@ -1037,16 +1037,25 @@ def on_workflow_split(
     )
 
 
-def on_deadline(ref: AttemptRef) -> Transition:
-    """Deadline expiry as a transition: RUNNING → EXPIRED. Pre-Phase-8 the
-    reclaim expired only the lease and the run row stayed ``running`` with
-    ``finished_at = NULL`` forever — the deliberate fix makes EXPIRED a
-    terminal attempt state (the applier stamps ``finished_at``); ``/api/runs``
-    projects the new ``expired`` status. The task overlay and event log stay
-    untouched, as today. LANDING attempts are structurally exempt (a
-    different state)."""
+def on_deadline(
+    ref: AttemptRef, *, reason: str = "the worker stopped responding",
+) -> Transition:
+    """RUNNING → EXPIRED: the run's worker is gone, so nothing will submit it.
+
+    Two callers: the reconciler when the deadline passes, and worker check-in,
+    which proves the worker's previous run is lost without waiting for it.
+    ``reason`` is what the operator reads. The task overlay stays untouched, so
+    the brief is dispatchable again at once; the events let open pages show it.
+    LANDING attempts are structurally exempt (a different state)."""
     return Transition(
         ref=ref,
-        fields={},
+        fields={"failure_reason": reason},
         state=AttemptState.EXPIRED,
+        events=(
+            TransitionEvent(
+                "run_finished", run_id=ref.id, queue=ref.queue, task=ref.task,
+                payload={"status": "expired", "reason": reason},
+            ),
+            TransitionEvent("queue_changed", queue=ref.queue, task=ref.task),
+        ),
     )

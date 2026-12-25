@@ -921,13 +921,13 @@ def test_every_land_kind_has_a_transition() -> None:
 # ---- deadline ------------------------------------------------------------------ #
 
 
-def test_on_deadline_expires_the_attempt_and_nothing_else() -> None:
+def test_on_deadline_expires_the_attempt_and_holds_nothing() -> None:
     # Phase 8 behavior fix: EXPIRED is terminal (the applier stamps
     # finished_at), unlike the pre-phase zombie that stayed "running" forever.
     t = on_deadline(REF)
     assert t.state is AttemptState.EXPIRED
-    assert t.fields == {}
-    assert t.events == ()
+    assert t.fields == {"failure_reason": "the worker stopped responding"}
+    assert [e.kind for e in t.events] == ["run_finished", "queue_changed"]
     assert t.effects.hold is None
     assert t.effects.clear_hold is False
     assert t.effects.frontmatter == ()

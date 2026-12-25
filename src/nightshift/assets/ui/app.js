@@ -97,6 +97,7 @@ const state = {
   playlistInfoName: null, // playlist open in the full-area info pane (view "playlist-info")
   playlistInfoReturn: "playlists", // view the info pane was opened from; back and Save return there
   playlistInfoData: null, // loaded {name, repository, task_count} for the info pane
+  expiredTasks: {},      // task id -> {reason, waiting_on} for this queue's briefs whose last run expired
   blockedTasks: {},      // task id -> {reason, state} for tasks blocked or quarantined by manager
   workflows: {},         // /api/workflows payload: {name: [ordered step ids]}
   selectedPlaylist: null,        // playlist-list cursor (name string, null = library)
@@ -210,6 +211,7 @@ const STATE_LABELS = {
   // the two pauses apart at a glance.
   ci_red: "CI hold",
   completed: "Completed",
+  expired: "Expired",
   error: "Failed",
   stopped: "Cancelled",
   skipped: "Skipped",
@@ -524,6 +526,12 @@ async function transport(action, extra = {}, { follow = true } = {}) {
   const body = { action, mode: getMode(), queue: state.activePlaylist, ...extra };
   const { data } = await sendJSON("/api/transport", "POST", body);
   if (data && data.state) ingestState(data);
+  if (data && data.error) alert(data.error);
+  // Run now on a brief that something still holds back: say so, or the click
+  // looks like it did nothing.
+  if (data && data.waiting_on) {
+    alert(`It will run first once it can. Waiting: ${data.waiting_on.join("; ")}.`);
+  }
   // Hitting play follows the run to the Now view, wherever it was triggered
   // from (bottom-bar, idle hero, a queue-row double-click). A selected task has
   // already moved the server cursor, so the run starts from there; this just
@@ -762,6 +770,7 @@ async function loadQueue() {
   } catch { state.playPriorities = []; }
   // Blocked-task state is needed to display correct status for dispatched tasks.
   await loadBlocked();
+  await loadExpired();
   await loadSchedules();
   await loadFindings();
   refreshJanitor();
@@ -794,6 +803,35 @@ async function loadBlocked() {
   } catch {
     state.blockedTasks = {};
   }
+}
+// Briefs in the focused queue whose last run expired: why, and what the retry
+// is waiting for. Setting the task to Ready, or a new run, takes it off the list.
+async function loadExpired() {
+  try {
+    const list = await getJSON(`/api/expired${queueParam()}`);
+    state.expiredTasks = Object.fromEntries((list || []).map((e) => [e.task, e]));
+  } catch {
+    state.expiredTasks = {};
+  }
+}
+
+// The status a brief takes from its latest run. An expired run stays in History
+// for good, but its brief is simply queued again once the operator sets Ready.
+function statusFromRun(task, rec) {
+  if (!rec) return "pending";
+  if (rec.status === "expired" && !(task in state.expiredTasks)) return "pending";
+  return rec.status;
+}
+
+// "Worker restarted…" plus what the retry is waiting for, as plain sentences.
+function expiredLines(info) {
+  const waits = info.waiting_on || [];
+  return [
+    `Last run expired: ${info.reason}.`,
+    waits.length
+      ? `Waiting to retry: ${waits.join("; ")}.`
+      : "It will run again when a worker is free.",
+  ];
 }
 // Workers page dismiss calls this after clearing a hold so queue-row badges
 // drop without a full reload.
@@ -2344,12 +2382,13 @@ function queueRowAside(item, isNow) {
     const overlay = state.blockedTasks[item.task];
     status = (overlay && overlay.state) || "blocked";
   }
-  else if (rec) status = rec.status;
-  else status = "pending";
+  else status = statusFromRun(item.task, rec);
 
   const status_box = document.createElement("div");
   status_box.className = "q-status";
-  status_box.append(statusPill(status));
+  const pill = statusPill(status);
+  if (status === "expired") pill.title = expiredLines(state.expiredTasks[item.task]).join("\n");
+  status_box.append(pill);
   aside.append(status_box);
 
   const timing = document.createElement("div");
@@ -4714,9 +4753,12 @@ function statusOptions(draft) {
   // only be *shown* selected, never set by hand, so its setter is a no-op.
   // Selecting Ready (or any other status) clears the blocked overlay locally;
   // Save then issues the release (see saveDetail).
+  // "Expired" is manager-owned in the same way, and gives way to any other hold.
+  const held = () => !!(draft.disabled || draft.quarantined || draft.failed
+                        || draft.completed || draft.blocked);
   const statuses = [
-    ["Ready",      () => !draft.disabled && !draft.quarantined && !draft.failed
-                          && !draft.completed && !draft.blocked],
+    ["Ready",      () => !held() && !draft.expired],
+    ["Expired",    () => !held() && !!draft.expired],
     ["Disabled",   () => !!draft.disabled],
     ["Failed",     () => !!draft.failed],
     ["Blocked",    () => !!draft.blocked],
@@ -4727,12 +4769,13 @@ function statusOptions(draft) {
     if (!on) return;
     // Blocked is not hand-settable; clicking it is inert (it stays whatever the
     // manager overlay says). Any other selection moves off Blocked.
-    if (label === "Blocked") return;
+    if (label === "Blocked" || label === "Expired") return;
     draft.disabled = label === "Disabled";
     draft.quarantined = label === "Quarantine";
     draft.failed = label === "Failed";
     draft.completed = label === "Completed";
     draft.blocked = false;
+    draft.expired = false;
   }]);
 }
 
@@ -5047,6 +5090,10 @@ function draftFromBrief(brief) {
     // moved OFF Blocked (rather than on every save of a blocked task).
     blocked: !!(state.blockedTasks && brief.task && state.blockedTasks[brief.task]),
     blockedInitial: !!(state.blockedTasks && brief.task && state.blockedTasks[brief.task]),
+    // The last run expired. Works like Blocked: shown by the manager, and
+    // cleared on Save once the operator picks another status.
+    expired: !!(brief.task && state.expiredTasks[brief.task]),
+    expiredInitial: !!(brief.task && state.expiredTasks[brief.task]),
     evergreen: !!brief.evergreen,
     automerge: !!(brief.frontmatter && brief.frontmatter.automerge),
     draft: !!(brief.frontmatter && brief.frontmatter.draft),
@@ -5197,6 +5244,18 @@ function blockedSection(overlay) {
     bl.body.append(hint);
   }
   return bl.panel;
+}
+
+// The EXPIRED section: why the last run was lost and what the retry waits for.
+function expiredSection(info) {
+  const ex = expando("Expired", { open: true });
+  for (const line of [...expiredLines(info), "To clear this, set Status to Ready and save."]) {
+    const p = document.createElement("p");
+    p.className = "blocked-reason";
+    p.textContent = line;
+    ex.body.append(p);
+  }
+  return ex.panel;
 }
 
 // Thumbs up/down rating for a run — the operator's manual quality verdict,
@@ -5496,8 +5555,7 @@ function taskDetailContent(brief, draft, opts = {}) {
     const overlay = state.blockedTasks[task];
     status = (overlay && overlay.state) || "blocked";
   }
-  else if (rec) status = rec.status;
-  else status = "pending";
+  else status = statusFromRun(task, rec);
 
   // The new-task pane leads with a "new task" line in place of the File/Status
   // grid (there is no file path or run status yet).
@@ -5676,6 +5734,8 @@ function taskDetailContent(brief, draft, opts = {}) {
     frag.append(blockedSection(overlay));
   }
 
+  if (!creating && status === "expired") frag.append(expiredSection(state.expiredTasks[task]));
+
   // Settings — segmented switches (left) + model dropdown (right). A plain
   // (always-open, unlabelled) panel below the log, not an expando.
   const set = document.createElement("section");
@@ -5805,12 +5865,16 @@ async function saveDetail(brief, draft, errEl, scheduleId = null) {
   // blocked overlay is a manager-owned DB hold, not a task flag. When the
   // operator moved the STATUS control off Blocked (e.g. to Ready), clear the
   // hold so the task is dispatchable again.
-  if (draft.blockedInitial && !draft.blocked && !isRepeating(draft)) {
+  const unblock = draft.blockedInitial && !draft.blocked;
+  const unexpire = draft.expiredInitial && !draft.expired;
+  if ((unblock || unexpire) && !isRepeating(draft)) {
     const rel = await sendJSON(
       `/api/tasks/${encodeURIComponent(brief.task)}/reset${queueParam()}`, "POST");
-    if (!rel.ok) {
+    // An expired brief may have been picked up again while the pane was open:
+    // then there is nothing left to release.
+    if (!rel.ok && (unblock || rel.status !== 404)) {
       if (errEl) {
-        errEl.textContent = (rel.data && rel.data.error) || "could not clear blocked status";
+        errEl.textContent = (rel.data && rel.data.error) || "could not set the task to Ready";
         errEl.hidden = false;
       }
       return;
@@ -6096,6 +6160,17 @@ function renderHistoryDetail() {
     res.textContent = rec.result_line;
     const badge = rec.status === "error" ? failureBadge(rec.failure_kind) : null;
     if (badge) res.append(badge);
+    body.append(res);
+  }
+  if (rec.status === "expired") {
+    // The waiting line belongs to the brief's latest run only.
+    const info = state.expiredTasks[rec.task];
+    const lines = info && info.run_id === run.id
+      ? expiredLines(info)
+      : [`This run expired: ${rec.failure_reason || "the worker stopped responding"}.`];
+    const res = document.createElement("div");
+    res.className = "detail-result";
+    res.textContent = lines.join(" ");
     body.append(res);
   }
   if (rec.error && (rec.status === "error" || rec.status === "aborted")) {

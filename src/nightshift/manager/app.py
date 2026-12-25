@@ -208,6 +208,8 @@ def create_app(
     # still are. Deliberately in-memory (a restart clears a cooldown early —
     # harmless); queue pause/mode state is the durable piece (in the store).
     app.state.worker_cooldowns = {}
+    # Queue label -> the task an operator pressed Run now on; it goes first.
+    app.state.run_next = {}
     app.state.store = store  # may be None until lifespan opens one
     app.state.git_executors = executors
     app.state.sync_throttle = sync_throttle

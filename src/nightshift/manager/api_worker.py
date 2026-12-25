@@ -102,10 +102,10 @@ from nightshift.manager.work_orders import (
     DocsBlocked,
     build_work_order,
     is_ci_fix_task,
+    red_repos,
     task_meta,
 )
 from nightshift.model_id import provider_of
-from nightshift.queue_config import ci_monitoring_enabled
 from nightshift.schedules import RUN_KIND
 from nightshift.spawn_daily import (
     is_failed,
@@ -125,6 +125,7 @@ from nightshift.task_files import (
     write_artifact,
 )
 from nightshift.transitions import (
+    on_deadline,
     on_janitor_result,
     on_land_enqueued,
     on_land_result,
@@ -595,8 +596,54 @@ def register_worker_api(
     # Worker API
     # ===================================================================== #
 
+    async def _expire_lost_runs(
+        body: CheckinBody, previous: dict[str, Any] | None,
+    ) -> None:
+        """A worker checks in only when it has no run in hand (at process start,
+        or after its loop failed), so a RUNNING attempt it still owns is lost.
+        Expire it now instead of waiting for the deadline. LANDING attempts are
+        already submitted and belong to the land job."""
+        old_pid = ((previous or {}).get("meta") or {}).get("pid")
+        same_process = old_pid is not None and old_pid == (body.meta or {}).get("pid")
+        reason = (
+            "the worker hit an error and dropped this run" if same_process
+            else "the worker restarted before this run finished"
+        )
+        expired = False
+        for attempt in await _store().live_attempts():
+            if (
+                attempt.get("worker_id") != body.worker_id
+                or attempt.get("state") != AttemptState.RUNNING
+            ):
+                continue
+            t = on_deadline(
+                AttemptRef(
+                    id=attempt["id"],
+                    queue=_queue_from_label(attempt.get("queue")),
+                    task=attempt["task"],
+                ),
+                reason=reason,
+            )
+            event_ids = await _store().apply_transition(
+                t, expected_status=AttemptState.RUNNING,
+                expected_worker_id=body.worker_id,
+            )
+            if event_ids is None:
+                continue
+            expired = True
+            for event_id, ev in zip(event_ids, t.events, strict=True):
+                await _broadcast({
+                    "id": event_id, "kind": ev.kind, "run_id": ev.run_id,
+                    "queue": ev.queue, "task": ev.task,
+                    "payload": dict(ev.payload or {}),
+                })
+        if expired:
+            # Drop the lost run from the worker's row too.
+            await _registry().set_idle(body.worker_id)
+
     @app.post("/api/worker/checkin", dependencies=[Depends(_require_secret)])
     async def worker_checkin(body: CheckinBody) -> JSONResponse:
+        previous = await _store().get_worker(body.worker_id)
         worker = await _registry().checkin(
             body.worker_id,
             backend=body.backend,
@@ -606,6 +653,7 @@ def register_worker_api(
             mcps=body.mcps,
             meta=body.meta,
         )
+        await _expire_lost_runs(body, previous)
         await _emit("worker_registered", payload={"worker_id": body.worker_id})
         return JSONResponse(
             {
@@ -696,19 +744,8 @@ def register_worker_api(
         # never excluded -- it is the thing that turns the repo green. Filtered
         # to repos at least one queue currently monitors, so a stale red row
         # left behind after monitoring was switched off never gates dispatch.
-        monitored_repos: set[str] = set()
-        for q in _all_queues():
-            tasks_rel = playlists_mod.tasks_rel(q)
-            config = load_queue_config(tasks_root, tasks_rel)
-            if ci_monitoring_enabled(config):
-                repo = config.get("repo")
-                if repo:
-                    monitored_repos.add(repo)
         ci_rows = await store.repo_ci()
-        red = {
-            r for r, row in ci_rows.items()
-            if row.get("state") == "red" and r in monitored_repos
-        }
+        red = red_repos(tasks_root, _all_queues(), ci_rows)
         if red:
             for cands in candidates_by_queue.values():
                 for cand in cands:
@@ -780,6 +817,10 @@ def register_worker_api(
             blocked=blocked,
             state=app.state.sched_state,
             dedication=dedication,
+            requested={
+                (_queue_from_label(label), task)
+                for label, task in app.state.run_next.items()
+            },
         )
         if chosen is None:
             return JSONResponse({"work": None, "queue_pauses": dict(queue_pauses)}, status_code=200)
@@ -791,6 +832,8 @@ def register_worker_api(
         if order is None:
             # Lost a race for this task; let the worker poll again shortly.
             return JSONResponse({"work": None}, status_code=200)
+        if app.state.run_next.get(chosen.label) == chosen.task:
+            del app.state.run_next[chosen.label]
         return JSONResponse({"work": order, "queue_pauses": dict(queue_pauses)})
 
     @app.post("/api/worker/heartbeat", dependencies=[Depends(_require_secret)])

@@ -25,12 +25,17 @@ from nightshift.manager.scheduler import (
     queue_label,
 )
 from nightshift.preflight import resolve_preflight_cmd
-from nightshift.queue_config import format_validate_cmd, resolve_validate_cmd
+from nightshift.queue_config import (
+    ci_monitoring_enabled,
+    format_validate_cmd,
+    resolve_validate_cmd,
+)
 from nightshift.spawn_daily import (
     is_completed,
     is_disabled,
     is_failed,
     is_quarantined,
+    load_queue_config,
     resolve_config,
     split_frontmatter,
 )
@@ -73,6 +78,19 @@ def task_meta(tasks_root: Path, task: str, queue: str | None) -> dict[str, Any]:
         return split_frontmatter(path.read_text(errors="replace"))[0]
     except OSError:
         return {}
+
+
+def red_repos(
+    tasks_root: Path, queues: Iterable[str | None], ci_rows: dict[str, dict[str, Any]],
+) -> set[str]:
+    """The repos whose failing CI gates dispatch: recorded red, and monitored by
+    at least one queue right now."""
+    monitored: set[str] = set()
+    for queue in queues:
+        config = load_queue_config(tasks_root, playlists_mod.tasks_rel(queue))
+        if ci_monitoring_enabled(config) and config.get("repo"):
+            monitored.add(config["repo"])
+    return {r for r, row in ci_rows.items() if row.get("state") == "red" and r in monitored}
 
 
 def is_ci_fix_task(

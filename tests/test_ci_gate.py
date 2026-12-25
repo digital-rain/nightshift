@@ -1112,3 +1112,24 @@ def test_an_ordinary_work_order_carries_a_null_kind(unmonitored):
     order = _poll(client)
     assert order and order["task"] == "alpha"
     assert order["kind"] is None
+
+
+def test_wait_reasons_name_red_ci_even_when_the_queue_was_paused_first(gate):
+    """The reconciler records no holds for a paused queue, so the reasons must
+    come from the same live check as dispatch, or Run now says nothing."""
+    ws, store, stub, client = gate
+    _checkin(client)
+    task = client.get("/api/queue", params={"queue": ""}).json()[0]["task"]
+
+    def play(name):
+        return client.post(
+            "/api/transport", json={"action": "play", "queue": "", "task": name}
+        ).json()
+
+    client.post("/api/transport", json={"action": "pause", "queue": ""})
+    stub.status = CiStatus(CiState.RED, head_sha="bbb", detail="pytest: failure")
+    _open_throttle(client)
+    _reconcile(client)
+    assert _call(client, store.get_task_state, None, task) is None
+    assert play(task)["waiting_on"] == ["CI is failing on the repo's main branch"]
+    assert "waiting_on" not in play(_fix_brief(ws).stem), "the fix brief is exempt"

@@ -29,6 +29,7 @@ function slice(start, after) {
 
 // STATE_LABELS through statusPill(), and the row's right-hand block.
 const pillSrc = slice("const STATE_LABELS = {", "// Build-status dot for a Playlists row");
+const runStatusSrc = slice("function statusFromRun(task, rec) {", "// \"Worker restarted");
 const asideSrc = slice("function queueRowAside(item, isNow) {", "// One queue row, shared by");
 
 // ---- Minimal DOM shim -----------------------------------------------------
@@ -47,14 +48,14 @@ function makeEl(tag = "div") {
 // `rec` is the task's latest run record, or null when it has never run.
 function load(rec = null, blockedTasks = {}) {
   const document = { createElement: makeEl };
-  const state = { player: { state: "idle" }, blockedTasks };
+  const state = { player: { state: "idle" }, blockedTasks, expiredTasks: {} };
   const latestRecordFor = () => (rec ? { rec, run: rec } : null);
   const formatWhen = () => "";
   const taskDuration = () => "";
   // eslint-disable-next-line no-new-func
   const factory = new Function(
     "document", "state", "latestRecordFor", "formatWhen", "taskDuration",
-    `${pillSrc}\n${asideSrc}\n return { queueRowAside };`,
+    `${pillSrc}\n${runStatusSrc}\n${asideSrc}\n return { queueRowAside };`,
   );
   return factory(document, state, latestRecordFor, formatWhen, taskDuration);
 }

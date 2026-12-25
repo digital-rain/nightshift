@@ -43,7 +43,7 @@ Since the attempts schema migration (rebuild Phase 8), a dispatched task run is 
 | `blocked` | Terminal — honest block or HOLD-classified failure |
 | `failed` | Terminal — worker error |
 | `conflict` | Terminal — land refused (merge conflict/rejection) |
-| `expired` | Terminal — deadline elapsed without a submit |
+| `expired` | Terminal — the worker was lost: the deadline elapsed, or the worker checked in again without submitting. The task is dispatchable again at once |
 | `aborted` / `skipped` | Terminal — operator stop / neutral submit |
 
 A task with a **live** attempt (`running`, `landing`) cannot be re-leased (partial unique index `attempts_live_task_uniq`). Every terminal attempt gets `finished_at`. The old `RunStatus` vocabulary survives only on the wire (worker submits, `/api/runs*` views).
@@ -130,6 +130,7 @@ Since rebuild Phase 7 the poll hot path is **read-only** — a no-work poll perf
 
 - **Hold set/clear:** the unroutable (`no_capable_worker`-family) and bad-repo-reference `blocked` holds and the `repo_unavailable` pauses, with the same dedup and one-warning-per-queue behavior the poll path used to have. It also **auto-clears its own holds** when they no longer apply (a capable worker checked in; the repo reappeared) — but only holds whose reason matches the unroutable vocabulary. Operator-actionable blocks (validation, resolve, bad repo reference) are left for the explicit Reset.
 - **Deadline expiry:** live attempts past their deadline transition `running → expired` (terminal, `finished_at` stamped). `landing` attempts are exempt — only the land job or startup recovery may consume them.
+  Worker check-in does the same without waiting: a worker checks in only with no run in hand, so any `running` attempt it still owns is expired there and then. `failure_reason` records which of the two it was.
 - **Terminal GC and land recovery:** abandoned worktrees/branches torn down; interrupted `landing` attempts re-driven or parked on startup.
 - **Worker liveness:** silent workers marked offline.
 
@@ -160,6 +161,8 @@ Independently of the manager, each worker counts consecutive `error`/`blocked` s
 |---|---|---|
 | Toggle `quarantined`/`failed`/`disabled`/`completed` | Detail-pane status control → `PATCH /api/tasks/{task}` | Plain frontmatter write. Toggling quarantined/failed **off** also emits `task_released`, resets the phase-A watch, and clears the retry backoff (`clear_task_backoff`) so "dispatchable now" means now. The counter survives, as streak history did. |
 | **Reset** | Detail-pane button (non-conflict blocked tasks) → `POST /api/tasks/{task}/reset` | Clears the DB `blocked`/`repo_unavailable` hold only; 404 if the task holds neither. Never touches frontmatter. |
+| **Ready** on an expired task | Detail-pane status control → the same `reset` endpoint | Emits `task_released` with the expired attempt's id, which takes the task off `/api/expired` and clears its backoff. A `ci_red`/`repo_unavailable` hold stays. Not needed for the retry itself. |
+| **Run now** | History run pane → `play` with a `task` | Unpauses the queue and puts that task ahead of all others (in memory; dropped by Pause/Stop/Skip). If something holds it back, the response lists it in `waiting_on`. |
 | **Resolve** | Detail-pane button (conflict/validation holds) | Spawns the resolve subprocess; the resolved SHA lands via the repo executor and the origin attempt transitions accordingly. |
 | **Play / Pause / Stop** | Transport | Durable pause set/clear (§5); Stop also aborts live attempts. |
 
@@ -192,7 +195,7 @@ Display status priority in the queue rows and detail pane:
 3. `failed` → Failed (`.status.error` treatment)
 4. `disabled` → Disabled (`.status.disabled`, the inert gray treatment)
 5. `blockedTasks[task]` (from `/api/blocked`) → Blocked / Paused
-6. Latest run record → run status
+6. Latest run record → run status; an expired run counts only while the task is in `expiredTasks` (from `/api/expired`), otherwise Pending
 7. default → Pending
 
 A disabled queue row carries no separate "disabled" badge — the status display

@@ -38,6 +38,7 @@ from nightshift.manager.api_janitor import register_janitor_api
 from nightshift.manager.api_playlists import register_playlist_api
 from nightshift.manager.api_repo_tasks import register_repo_tasks_api
 from nightshift.manager.api_schedules import register_schedules_api, run_failed
+from nightshift.manager.dispatch_wait import waiting_on
 from nightshift.manager.registry import Registry
 from nightshift.manager.scheduler import queue_label
 from nightshift.manager.store import NightshiftStore
@@ -818,7 +819,8 @@ def register_operator_api(
 
     @app.post("/api/tasks/{task}/reset")
     async def reset_task(task: str, queue: str | None = None) -> JSONResponse:
-        """Clear the DB ``blocked``/``repo_unavailable``/``ci_red`` overlay.
+        """Set a task back to Ready: clear the DB ``blocked``/
+        ``repo_unavailable``/``ci_red`` overlay, or an expired last run.
 
         This is the explicit release action for non-auto-clearing blocked
         states (validation-failed, unroutable, bad-repo-reference). It does
@@ -832,6 +834,21 @@ def register_operator_api(
         target = _resolve_queue(queue)
         store = _store()
         prior = await store.get_task_state(target, task)
+        expired = [
+            a for a in await store.expired_attempts(target) if a["task"] == task
+        ]
+        for attempt in expired:
+            # The event is the record that the operator settled this expiry.
+            await _emit(
+                "task_released", run_id=attempt["id"], queue=target, task=task,
+                payload={"prior_state": "expired"},
+            )
+        if expired and (prior or {}).get("state") != TaskHoldKind.BLOCKED:
+            # CI and repo holds are not the operator's to clear here: they still
+            # apply and lift by themselves.
+            await store.clear_task_backoff(target, task)
+            await _emit("queue_changed", queue=target, task=task)
+            return JSONResponse({"released": True, "prior_state": "expired"})
         if not prior or prior.get("state") not in (
             TaskHoldKind.BLOCKED, TaskHoldKind.REPO_UNAVAILABLE,
             TaskHoldKind.CI_RED,
@@ -1107,7 +1124,13 @@ def register_operator_api(
                     )
                 await _emit("run_finished", run_id=att["id"], queue=target)
 
+        waiting: list[str] = []
         if req.action == "play":
+            if req.task:
+                brief = tasks_root / playlists_mod.tasks_rel(target) / f"{req.task}.md"
+                if not brief.exists():
+                    return JSONResponse({"error": "task not found"}, status_code=404)
+                app.state.run_next[key] = req.task
             await store.set_queue_pause(key, None)
             _queue_failure_state[key] = failure_policy.QueueFailureState()
             target_rel = playlists_mod.tasks_rel(target)
@@ -1121,6 +1144,12 @@ def register_operator_api(
                     )
                     await store.clear_task_backoff(target, row["task"])
                 await _commit(f"nightshift: play {key} — release failed tasks")
+            if req.task:
+                await store.clear_task_backoff(target, req.task)
+                waiting = await waiting_on(
+                    store, _registry(), workspace, tasks_root, _all_queues(),
+                    target, req.task,
+                )
         elif req.action == "pause":
             await store.set_queue_pause(key, "operator")
         elif req.action == "stop":
@@ -1158,7 +1187,10 @@ def register_operator_api(
             )
             await _commit(f"nightshift: retry {req.task} in {key}")
             await _emit("queue_changed", queue=target, task=req.task)
-        return JSONResponse(await _state_payload())
+        if req.action in ("pause", "stop", "skip"):
+            app.state.run_next.pop(key, None)
+        payload = await _state_payload()
+        return JSONResponse({**payload, "waiting_on": waiting} if waiting else payload)
 
     register_playlist_api(
         app,
@@ -1310,6 +1342,27 @@ def register_operator_api(
             *fm_rows,
         ]
         return JSONResponse([jsonable(b) for b in rows])
+
+    @app.get("/api/expired")
+    async def get_expired(queue: str | None = None) -> JSONResponse:
+        """One queue's briefs whose last run expired: why, and what the retry is
+        waiting for (empty when the next free worker will take it)."""
+        target = _resolve_queue(queue)
+        tasks_dir = tasks_root / playlists_mod.tasks_rel(target)
+        store = _store()
+        return JSONResponse([
+            {
+                "task": a["task"],
+                "run_id": a["id"],
+                "reason": a.get("failure_reason") or "the worker stopped responding",
+                "waiting_on": await waiting_on(
+                    store, _registry(), workspace, tasks_root, _all_queues(),
+                    target, a["task"],
+                ),
+            }
+            for a in await store.expired_attempts(target)
+            if (tasks_dir / f"{a['task']}.md").exists()
+        ])
 
     @app.get("/api/runs/{run_id}/{task}/log")
     async def get_run_log(

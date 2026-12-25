@@ -355,26 +355,37 @@ def pick_next(
     blocked: set[tuple[str | None, str]],
     state: SchedulerState,
     dedication: dict[str, list[str]] | None = None,
+    requested: set[tuple[str | None, str]] | None = None,
 ) -> TaskCandidate | None:
     """End-to-end arbitration over already-built per-queue candidate lists.
+
+    ``requested`` holds the tasks an operator pressed Run now on. An eligible
+    one goes before everything else; one that is held does not stop the rest.
 
     ``present_tasks`` (for ``after:`` resolution) is the set of every task stem
     currently in *any* queue -- a dependency is satisfied once its file is gone.
     """
     present_tasks = {c.task for cands in candidates_by_queue.values() for c in cands}
-    heads: list[TaskCandidate] = []
-    for cands in candidates_by_queue.values():
-        head = queue_head(
-            cands,
-            worker=worker,
-            leased=leased,
-            blocked=blocked,
-            present_tasks=present_tasks,
-            dedication=dedication,
+
+    def heads(pools: list[list[TaskCandidate]]) -> list[TaskCandidate]:
+        found = (
+            queue_head(
+                cands,
+                worker=worker,
+                leased=leased,
+                blocked=blocked,
+                present_tasks=present_tasks,
+                dedication=dedication,
+            )
+            for cands in pools
         )
-        if head is not None:
-            heads.append(head)
-    chosen = arbitrate(heads, state)
+        return [head for head in found if head is not None]
+
+    pools = list(candidates_by_queue.values())
+    wanted = [
+        [c for c in cands if (c.queue, c.task) in (requested or ())] for cands in pools
+    ]
+    chosen = arbitrate(heads(wanted) or heads(pools), state)
     if chosen is not None:
         state.record(chosen.queue)
     return chosen
