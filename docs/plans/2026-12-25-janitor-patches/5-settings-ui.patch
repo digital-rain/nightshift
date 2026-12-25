@@ -1,0 +1,841 @@
+diff --git a/src/nightshift/assets/ui/app.js b/src/nightshift/assets/ui/app.js
+index bc04b85..0f6803a 100644
+--- a/src/nightshift/assets/ui/app.js
++++ b/src/nightshift/assets/ui/app.js
+@@ -4438,6 +4438,8 @@ function buildPlaylistInfoContent(info) {
+       { rows: 6, placeholder: "free-form notes (markdown)" }));
+   }
+ 
++  body.append(janitorSection(isLibrary ? null : info.name));
++
+   const actions = document.createElement("div");
+   actions.className = "detail-actions";
+   const err = document.createElement("p");
+@@ -4554,6 +4556,12 @@ async function savePlaylistInfo(info, errEl) {
+     if (errEl) { errEl.textContent = "name is required"; errEl.hidden = false; }
+     return;
+   }
++  // First, because a rename moves the Janitor and a new repository turns it off.
++  const janitorError = await saveJanitorDraft();
++  if (janitorError) {
++    if (errEl) { errEl.textContent = janitorError; errEl.hidden = false; }
++    return;
++  }
+ 
+   if (isLibrary) {
+     const payload = {};
+diff --git a/src/nightshift/assets/ui/index.html b/src/nightshift/assets/ui/index.html
+index 1670e18..058d428 100644
+--- a/src/nightshift/assets/ui/index.html
++++ b/src/nightshift/assets/ui/index.html
+@@ -578,6 +578,7 @@
+     <script src="analytics.js"></script>
+     <script src="schedules.js"></script>
+     <script src="findings.js"></script>
++    <script src="janitor.js"></script>
+     <!-- The version skips copies cached from a manager started before it sent
+          no-cache (68cfb57). Once every manager does, changes need no bump. -->
+     <script src="app.js?v=3"></script>
+diff --git a/src/nightshift/assets/ui/janitor.js b/src/nightshift/assets/ui/janitor.js
+new file mode 100644
+index 0000000..7e9be5d
+--- /dev/null
++++ b/src/nightshift/assets/ui/janitor.js
+@@ -0,0 +1,408 @@
++// The Janitor section of the playlist info page, and the Janitor's row in the
++// Scheduled tab. Loaded before app.js and shares its globals.
++//
++// The switch, the buttons and the inventory act at once. The other settings are
++// a draft, saved by the page's own Save or before any of those acts.
++
++// What the open info page shows: {queue, data, draft, ask, edit}. `ask` is the
++// repository the inventory describes when that has to be settled before turning
++// on; `edit` is the inventory row being added or edited.
++let janitorPage = null;
++// Set by openJanitor for the section's first paint: {queue, ask}.
++let janitorJump = null;
++
++function janitorURL(queue, path = "") {
++  return `/api/janitor${path}${namedQueue(queue)}`;
++}
++
++function openJanitor(queue, ask = null) {
++  janitorJump = { queue, ask };
++  openPlaylistInfo(queue ?? LIBRARY_QUEUE);
++}
++
++// Send a change that a still-failed run can block: ask, then delete it. Returns
++// the new state, null when refused, or {ask} when the inventory's repository has
++// to be settled first.
++async function sendJanitor(queue, method, path, body) {
++  const { ok, data } = await sendJSON(janitorURL(queue, path), method, body);
++  if (ok) return data;
++  if (data && data.inventory_repo) return { ask: data.inventory_repo };
++  if (data && data.failed_run && !body.delete_failed_run) {
++    if (!confirm(
++      `"${data.failed_run}" is still failed. Delete it and re-activate the Janitor?\n\n`
++      + "To keep it, cancel, then fix or retry it: the Janitor re-activates when it succeeds.",
++    )) return null;
++    return sendJanitor(queue, method, path, { ...body, delete_failed_run: true });
++  }
++  alert((data && data.error) || "could not change the Janitor");
++  return null;
++}
++
++// ----- the Scheduled tab ---------------------------------------------------
++
++async function toggleJanitor(item, on = !item.active) {
++  const queue = state.activePlaylist;
++  const resuming = on && item.paused_reason && item.paused_reason !== "operator";
++  const result = resuming
++    ? await sendJanitor(queue, "POST", "/resume", {})
++    : await sendJanitor(queue, "PUT", "", { on });
++  if (result && result.ask) openJanitor(queue, result.ask);
++  else await loadQueue();
++}
++
++function janitorMenu(item) {
++  const entries = [
++    ["Run now", async () => {
++      await sendJanitor(state.activePlaylist, "POST", "/run", {});
++      await loadQueue();
++    }],
++    ["Edit…", () => openJanitor(state.activePlaylist)],
++  ];
++  if (!item.active && item.paused_reason !== "operator") {
++    entries.push(["Keep paused", () => toggleJanitor(item, false)]);
++  }
++  return entries;
++}
++
++// ----- the draft -----------------------------------------------------------
++
++function janitorDraft(data) {
++  const repeat = repeatFromTiming(data.timing);
++  // A rule that cannot be read has no mode; start from the usual one.
++  if (repeat.mode === "never") Object.assign(repeat, { mode: "at", time: "02:00" });
++  return { ...data.settings, repeat };
++}
++
++// Only what the operator changed, so a save cannot undo someone else's change.
++function janitorChanges({ data, draft }) {
++  const changes = {};
++  for (const key of Object.keys(data.settings)) {
++    if (draft[key] !== data.settings[key]) changes[key] = draft[key];
++  }
++  const schedule = repeatRule(draft.repeat);
++  if (schedule !== data.timing.schedule) changes.schedule = schedule;
++  if (draft.repeat.timezone !== data.timing.timezone) changes.timezone = draft.repeat.timezone;
++  return changes;
++}
++
++// Save the draft; returns the error to show, or null.
++async function saveJanitorDraft() {
++  const page = janitorPage;
++  if (!page) return null;
++  const changes = janitorChanges(page);
++  if (!Object.keys(changes).length) return null;
++  const { ok, data } = await sendJSON(janitorURL(page.queue), "PUT", changes);
++  if (!ok) return (data && data.error) || "could not save the Janitor's settings";
++  showJanitor(page, data);
++  return null;
++}
++
++// Save the draft, then act. `act` returns what sendJanitor does.
++async function janitorAct(page, act) {
++  const error = await saveJanitorDraft();
++  if (error) { alert(error); return; }
++  const result = await act();
++  if (!result) return;
++  if (result.ask) {
++    page.ask = result.ask;
++    paintJanitor(page);
++    return;
++  }
++  page.ask = null;
++  // Run now answers with the run, not the state.
++  showJanitor(page, result.settings ? result : await getJSON(janitorURL(page.queue)));
++}
++
++function showJanitor(page, data) {
++  page.data = data;
++  page.draft = janitorDraft(data);
++  paintJanitor(page);
++}
++
++// ----- the section ---------------------------------------------------------
++
++function janitorSection(queue) {
++  const section = document.createElement("section");
++  section.className = "janitor-section";
++  section.setAttribute("aria-label", "Janitor");
++  janitorPage = null;
++  getJSON(janitorURL(queue)).then((data) => {
++    if (!section.isConnected) return;
++    const jump = janitorJump && janitorJump.queue === queue ? janitorJump : null;
++    janitorJump = null;
++    janitorPage = { queue, section, ask: jump && jump.ask, edit: null };
++    showJanitor(janitorPage, data);
++    if (jump) section.scrollIntoView({ block: "start" });
++  }).catch((e) => {
++    section.append(janitorNote(`The Janitor's settings can't be shown: ${e.message}`));
++  });
++  return section;
++}
++
++function janitorNote(text) {
++  const p = document.createElement("p");
++  p.className = "ctl-note";
++  p.textContent = text;
++  return p;
++}
++
++function janitorButton(text, act, cls = "ghost-btn") {
++  const b = document.createElement("button");
++  b.type = "button";
++  b.className = cls;
++  b.textContent = text;
++  b.addEventListener("click", async () => {
++    b.disabled = true;
++    try { await act(); } finally { b.disabled = false; }
++  });
++  return b;
++}
++
++function janitorField(label, ...controls) {
++  const field = document.createElement("div");
++  field.className = "detail-field";
++  const span = document.createElement("span");
++  span.className = "detail-field-label";
++  span.textContent = label;
++  field.append(span, ...controls);
++  return field;
++}
++
++function paintJanitor(page) {
++  const { section, data, draft, queue } = page;
++  const rerender = () => paintJanitor(page);
++  section.innerHTML = "";
++  const title = document.createElement("h3");
++  title.className = "detail-h";
++  title.textContent = "Janitor";
++  section.append(title, janitorNote(
++    "Reviews this playlist's repository on a schedule. What it finds waits in FINDINGS, on Up Next, until you promote it."));
++
++  const send = (method, path, body) => () => sendJanitor(queue, method, path, body);
++  const act = (method, path, body) => () => janitorAct(page, send(method, path, body));
++  const blocked = !data.on && !!data.unavailable;
++  const row = document.createElement("div");
++  row.className = "settings-row";
++  row.append(labeledSegment("", "Janitor", blocked, null, [
++    ["On", () => data.on, () => { if (!data.on) act("PUT", "", { on: true })(); }],
++    ["Off", () => !data.on, () => { if (data.on) act("PUT", "", { on: false })(); }],
++  ]));
++  if (data.on) row.append(janitorButton("Run now", act("POST", "/run", {})));
++  section.append(row);
++  if (blocked) section.append(janitorNote(data.unavailable));
++  if (page.ask) section.append(janitorQuestion(page));
++  if (data.on) section.append(janitorFailure(page, act("POST", "/resume", {})));
++  section.append(janitorFacts(page));
++
++  const timing = document.createElement("div");
++  timing.className = "settings-row";
++  const mode = (name) => [() => draft.repeat.mode === name, () => { draft.repeat.mode = name; }];
++  timing.append(labeledSegment("", "Schedule", false, rerender,
++    [["Every…", ...mode("every")], ["At…", ...mode("at")]]));
++  timingInputs(timing, draft.repeat, rerender, false);
++  const schedule = janitorField("Schedule", timing, repeatNext(draft.repeat));
++  schedule.classList.add("repeat-control");
++  section.append(schedule);
++
++  const numbers = document.createElement("div");
++  numbers.className = "janitor-numbers";
++  numbers.append(
++    janitorNumber(page, "areas_per_run", "Areas per run"),
++    janitorNumber(page, "max_findings", "Findings per run"),
++    janitorNumber(page, "max_open", "Stop when this many are open"),
++    janitorField("Priority of promoted tasks", repeatSelect("Priority of promoted tasks",
++      [["", "Not set"], ...[0, 1, 2, 3, 4, 5].map((p) => [String(p), `P${p}`])],
++      draft.finding_priority === null ? "" : String(draft.finding_priority),
++      (v) => { draft.finding_priority = v === "" ? null : Number(v); }, rerender, false)),
++  );
++  section.append(numbers);
++
++  const auto = janitorField("Auto-promote", labeledSegment("", "Auto-promote", false, rerender, [
++    ["Yes", () => draft.auto_promote, () => { draft.auto_promote = true; }],
++    ["No", () => !draft.auto_promote, () => { draft.auto_promote = false; }],
++  ]));
++  const waiting = data.open.findings;
++  if (waiting && !data.settings.auto_promote) {
++    auto.append(janitorNote(
++      `Also promotes the ${waiting === 1 ? "finding" : `${waiting} findings`} waiting now.`));
++  }
++  section.append(auto);
++
++  const instructions = markdownField("Extra instructions", draft.instructions, "janitor-instructions",
++    { rows: 4, placeholder: "added to the Janitor's standing instructions (markdown)" });
++  instructions.querySelector("textarea").addEventListener("input", (e) => {
++    draft.instructions = e.target.value;
++  });
++  section.append(instructions);
++
++  if (data.removed) {
++    const forget = janitorButton("Forget removed findings", async () => {
++      if (confirm("The Janitor may then report them again. Forget them?")) {
++        await act("DELETE", "/removed", {})();
++      }
++    });
++    section.append(janitorField("Removed findings",
++      janitorNote(`${data.removed} removed, and not reported again.`), forget));
++  }
++  section.append(janitorInventory(page));
++}
++
++function janitorNumber({ data, draft }, key, label) {
++  const [low, high] = data.limits[key];
++  const input = document.createElement("input");
++  input.type = "number";
++  input.min = low;
++  input.max = high;
++  input.value = draft[key];
++  input.setAttribute("aria-label", label);
++  input.addEventListener("change", () => {
++    const value = parseInt(input.value, 10);
++    draft[key] = Number.isNaN(value) ? data.settings[key] : Math.min(high, Math.max(low, value));
++    input.value = draft[key];
++  });
++  return janitorField(label, input);
++}
++
++// Turning on after the repository changed: whose rows are these?
++function janitorQuestion(page) {
++  const box = document.createElement("div");
++  box.className = "janitor-question";
++  const answer = (fresh) => () => janitorAct(page, () =>
++    sendJanitor(page.queue, "PUT", "", { on: true, new_inventory: fresh }));
++  const row = document.createElement("div");
++  row.className = "settings-row";
++  row.append(
++    janitorButton("Start a new inventory", answer(true)),
++    janitorButton("Keep the current one", answer(false)),
++    janitorButton("Cancel", () => { page.ask = null; paintJanitor(page); }),
++  );
++  box.append(janitorNote(
++    `The inventory describes ${page.ask}, but this playlist now uses ${page.data.repo}.`), row);
++  return box;
++}
++
++function janitorFailure({ data, queue }, resume) {
++  const frag = document.createDocumentFragment();
++  const { timing } = data;
++  if (timing.active || timing.paused_reason === "operator") return frag;
++  const row = document.createElement("div");
++  row.className = "settings-row janitor-failure";
++  row.append(janitorNote("Paused, because the last run failed."));
++  if (timing.paused_by) {
++    row.append(janitorButton("Open the failed run", () => openTaskIn(timing.paused_by, queue), "link-btn"));
++  }
++  row.append(janitorButton("Resume", resume));
++  frag.append(row);
++  return frag;
++}
++
++function janitorFacts({ data, queue }) {
++  const { timing, last_run: last } = data;
++  const status = data.on ? scheduleState(timing)[0] : "Off";
++  const next = data.on && timing.active && timing.next.length
++    ? formatSlot(timing.next[0], timing.timezone) : "—";
++  const pairs = [["Status", status], ["Next run", next], ["Pace", janitorPace(data)]];
++  const frag = document.createDocumentFragment();
++  frag.append(metaGrid(pairs));
++  if (last) {
++    const what = last.survey ? "Surveyed the repository"
++      : `Reviewed ${last.rows.map((r) => r.name).join(", ")}`;
++    const found = last.survey ? ""
++      : `, ${last.findings} finding${last.findings === 1 ? "" : "s"}`;
++    frag.append(janitorField("Last run", janitorButton(
++      `${what} ${formatWhen(last.at)}${found}`, () => openTaskIn(last.task, queue), "link-btn")));
++  }
++  return frag;
++}
++
++// "29 areas, 4 runs a day: a full pass takes about 7 days".
++function janitorPace({ inventory, pace }) {
++  const areas = inventory.rows.length;
++  if (!areas) return "No inventory yet: the first run surveys the repository";
++  if (!pace) return `${areas} areas`;
++  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
++  const tidy = (n) => Number(n.toFixed(1));
++  const runs = pace.runs_per_day >= 1
++    ? `${plural(tidy(pace.runs_per_day), "run")} a day`
++    : `a run every ${plural(tidy(1 / pace.runs_per_day), "day")}`;
++  return `${plural(areas, "area")}, ${runs}: a full pass takes about ${plural(Math.max(1, Math.round(pace.days)), "day")}`;
++}
++
++// ----- the inventory -------------------------------------------------------
++
++function janitorInventory(page) {
++  const { rows } = page.data.inventory;
++  const { panel, body } = expando(`Inventory (${rows.length})`, { open: !!page.inventoryOpen || !!page.edit });
++  panel.querySelector(".xpanel-head").addEventListener("click", () => {
++    page.inventoryOpen = panel.classList.contains("open");
++  });
++  const same = (r) => page.edit && page.edit.was && page.edit.was.kind === r.kind && page.edit.was.name === r.name;
++  for (const row of rows) body.append(same(row) ? inventoryForm(page) : inventoryRow(page, row));
++  if (page.edit && !page.edit.was) {
++    body.append(inventoryForm(page));
++  } else {
++    body.append(janitorButton("+ Add a row", () => {
++      page.edit = { kind: "area", name: "", note: "" };
++      paintJanitor(page);
++    }));
++  }
++  return panel;
++}
++
++function inventoryRow(page, row) {
++  const el = document.createElement("div");
++  el.className = "inventory-row";
++  const main = document.createElement("div");
++  main.className = "schedule-main";
++  const name = document.createElement("div");
++  name.textContent = `${row.name} `;
++  name.append(smallBadge(row.kind, row.kind === "area"
++    ? "A path whose code and tests are reviewed" : "An idea that may have several implementations"));
++  const detail = document.createElement("div");
++  detail.className = "schedule-detail";
++  const swept = row.last_swept ? `Reviewed ${formatWhen(row.last_swept)}` : "Never reviewed";
++  detail.textContent = row.note ? `${swept} · ${row.note}` : swept;
++  main.append(name, detail);
++  el.append(
++    main,
++    janitorButton("Edit", () => {
++      page.edit = { kind: row.kind, name: row.name, note: row.note, was: { kind: row.kind, name: row.name } };
++      paintJanitor(page);
++    }, "link-btn"),
++    janitorButton("Remove", async () => {
++      if (!confirm(`Remove ${row.name} from the inventory?`)) return;
++      await janitorAct(page, () => sendJanitor(page.queue, "PUT", "/inventory",
++        { removed: [{ kind: row.kind, name: row.name }] }));
++    }, "link-btn"),
++  );
++  return el;
++}
++
++function inventoryForm(page) {
++  const { edit } = page;
++  const el = document.createElement("div");
++  el.className = "inventory-row";
++  const input = (label, key) => {
++    const i = document.createElement("input");
++    i.type = "text";
++    i.value = edit[key] || "";
++    i.placeholder = label;
++    i.setAttribute("aria-label", label);
++    i.addEventListener("input", () => { edit[key] = i.value; });
++    return i;
++  };
++  const close = () => { page.edit = null; paintJanitor(page); };
++  el.append(
++    repeatSelect("Kind", [["area", "area"], ["concept", "concept"]], edit.kind,
++      (v) => { edit.kind = v; }, () => {}, false),
++    input("Path or concept", "name"),
++    input("Note", "note"),
++    janitorButton("Save row", () => janitorAct(page, async () => {
++      const result = await sendJanitor(page.queue, "PUT", "/inventory", { rows: [edit] });
++      if (result) page.edit = null;
++      return result;
++    })),
++    janitorButton("Cancel", close),
++  );
++  return el;
++}
+diff --git a/src/nightshift/assets/ui/schedules.js b/src/nightshift/assets/ui/schedules.js
+index 6d70271..33a56c4 100644
+--- a/src/nightshift/assets/ui/schedules.js
++++ b/src/nightshift/assets/ui/schedules.js
+@@ -91,7 +91,7 @@ function repeatControl(brief, draft, rerender, locked) {
+     const link = document.createElement("button");
+     link.type = "button";
+     link.className = "link-btn";
+-    link.textContent = owner;
++    link.textContent = owner === JANITOR_ID ? "the Janitor" : owner;
+     link.addEventListener("click", () => openScheduleDetail(owner));
+     note.append(link, ". Changes here affect this run only.");
+     wrap.append(note);
+@@ -123,28 +123,42 @@ function repeatControl(brief, draft, rerender, locked) {
+   }
+   if (!isRepeating(draft)) return wrap;
+ 
+-  const field = (tag, props, onInput) => {
+-    const el = document.createElement(tag);
+-    el.className = "ctl-select";
+-    Object.assign(el, props, { disabled: locked });
+-    el.addEventListener("change", () => { onInput(el.value); rerender(); });
+-    return el;
+-  };
+-  const select = (label, options, value, onInput) => {
+-    const el = field("select", { ariaLabel: label }, onInput);
+-    for (const [val, text] of options) {
+-      const opt = document.createElement("option");
+-      opt.value = val;
+-      opt.textContent = text;
+-      el.append(opt);
+-    }
+-    el.value = value;
+-    return el;
+-  };
++  timingInputs(row, repeat, rerender, locked);
++  row.append(repeatSelect("If nothing changes",
++    [["success", "No changes is a success"], ["failure", "No changes is a failure"]],
++    repeat.no_change, (v) => { repeat.no_change = v; }, rerender, locked));
++  wrap.append(repeatNext(repeat));
++  return wrap;
++}
++
++function repeatField(tag, props, onInput, rerender, locked) {
++  const el = document.createElement(tag);
++  el.className = "ctl-select";
++  Object.assign(el, props, { disabled: locked });
++  el.addEventListener("change", () => { onInput(el.value); rerender(); });
++  return el;
++}
++
++function repeatSelect(label, options, value, onInput, rerender, locked) {
++  const el = repeatField("select", { ariaLabel: label }, onInput, rerender, locked);
++  for (const [val, text] of options) {
++    const opt = document.createElement("option");
++    opt.value = val;
++    opt.textContent = text;
++    el.append(opt);
++  }
++  el.value = value;
++  return el;
++}
+ 
++// The interval, or the days and time, and the zone.
++function timingInputs(row, repeat, rerender, locked) {
++  const field = (props, onInput) => repeatField("input", props, onInput, rerender, locked);
++  const select = (label, options, value, onInput) =>
++    repeatSelect(label, options, value, onInput, rerender, locked);
+   if (repeat.mode === "every") {
+     row.append(
+-      field("input", { type: "number", min: 1, value: repeat.count, ariaLabel: "Interval" },
++      field({ type: "number", min: 1, value: repeat.count, ariaLabel: "Interval" },
+         (v) => { repeat.count = Math.max(1, parseInt(v, 10) || 1); }),
+       select("Unit", REPEAT_UNITS, repeat.unit, (v) => { repeat.unit = v; }),
+     );
+@@ -153,7 +167,7 @@ function repeatControl(brief, draft, rerender, locked) {
+       repeat.month_day ? "month" : "week",
+       (v) => { repeat.month_day = v === "month" ? 1 : null; }));
+     if (repeat.month_day) {
+-      row.append(field("input",
++      row.append(field(
+         { type: "number", min: 1, max: 31, value: repeat.month_day, ariaLabel: "Day of the month" },
+         (v) => { repeat.month_day = Math.min(31, Math.max(1, parseInt(v, 10) || 1)); }));
+     } else {
+@@ -166,27 +180,26 @@ function repeatControl(brief, draft, rerender, locked) {
+         },
+       ])));
+     }
+-    row.append(field("input", { type: "time", value: repeat.time, ariaLabel: "Time" },
++    row.append(field({ type: "time", value: repeat.time, ariaLabel: "Time" },
+       (v) => { if (v) repeat.time = v; }));
+   }
+   const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
+   const zoneList = [...new Set([repeat.timezone, defaultTimezone(), "UTC", ...zones])];
+-  row.append(
+-    select("Timezone", zoneList.map((z) => [z, z]), repeat.timezone, (v) => { repeat.timezone = v; }),
+-    select("If nothing changes",
+-      [["success", "No changes is a success"], ["failure", "No changes is a failure"]],
+-      repeat.no_change, (v) => { repeat.no_change = v; }),
+-  );
++  row.append(select("Timezone", zoneList.map((z) => [z, z]), repeat.timezone,
++    (v) => { repeat.timezone = v; }));
++}
+ 
++// The line that lists the next slots, filled in when the server answers.
++function repeatNext(repeat) {
+   const next = document.createElement("div");
+   next.className = "ctl-note repeat-next";
+-  wrap.append(next);
+-  previewRepeat(draft).then((text) => { next.textContent = text; });
+-  return wrap;
++  previewRepeat(repeat).then((text) => { next.textContent = text; });
++  return next;
+ }
+ 
+-async function previewRepeat(draft) {
+-  const { schedule, timezone } = repeatPayload(draft);
++async function previewRepeat(repeat) {
++  const { timezone } = repeat;
++  const schedule = repeatRule(repeat);
+   const { ok, data } = await sendJSON("/api/schedules/preview", "POST", { schedule, timezone });
+   if (!ok) return (data && data.error) || "This timing isn't valid.";
+   return `Next: ${data.next.map((s) => formatSlot(s, timezone)).join(" · ")}`;
+@@ -296,7 +309,8 @@ function scheduleRow(item) {
+   toggle.textContent = item.active ? "Pause" : "Re-activate";
+   toggle.addEventListener("click", (e) => {
+     e.stopPropagation();
+-    if (item.active) scheduleAction(item, "pause");
++    if (item.id === JANITOR_ID) toggleJanitor(item);
++    else if (item.active) scheduleAction(item, "pause");
+     else resumeSchedule(item);
+   });
+   li.append(toggle);
+@@ -316,6 +330,10 @@ function scheduleRow(item) {
+ }
+ 
+ function openScheduleMenu(anchor, item) {
++  if (item.id === JANITOR_ID) {
++    openActionMenu(anchor, janitorMenu(item));
++    return;
++  }
+   const entries = [
+     ["Run now", () => scheduleAction(item, "run")],
+     ["Edit…", () => openScheduleDetail(item.id)],
+@@ -387,6 +405,10 @@ async function deleteSchedule(item) {
+ // --------------------------------------------------------------------------
+ 
+ function openScheduleDetail(id) {
++  if (id === JANITOR_ID) {
++    openJanitor(state.activePlaylist);
++    return;
++  }
+   clearDetailState();
+   state.detailSchedule = id;
+   state.detailReturn = "queue";
+diff --git a/src/nightshift/assets/ui/style.css b/src/nightshift/assets/ui/style.css
+index abe4bcf..6fc3633 100644
+--- a/src/nightshift/assets/ui/style.css
++++ b/src/nightshift/assets/ui/style.css
+@@ -280,6 +280,17 @@ button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px
+ .findings-section { margin-top: 24px; }
+ .findings-section .queue-upnext-actions { gap: 8px; }
+ .ghost-btn:disabled { opacity: 0.45; cursor: default; }
++/* The playlist info page's Janitor section. */
++.janitor-section { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; padding-top: 16px; border-top: 1px solid var(--border); }
++.janitor-section .ctl-note { margin: 0; }
++.janitor-section .settings-row { align-items: center; }
++.janitor-section .ghost-btn { align-self: flex-start; }
++.janitor-numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
++.janitor-failure .ctl-note { color: var(--warn); }
++.janitor-question { padding: 10px 12px; border: 1px solid var(--warn); border-radius: 8px; }
++.janitor-question .settings-row { margin-top: 10px; }
++.inventory-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
++.inventory-row input { flex: 1; min-width: 0; }
+ /* Where a dragged finding would land. */
+ .drop-before { box-shadow: 0 -3px 0 -1px var(--accent); }
+ .drop-after { box-shadow: 0 3px 0 -1px var(--accent); }
+diff --git a/tests/ui/janitor.test.mjs b/tests/ui/janitor.test.mjs
+new file mode 100644
+index 0000000..7524429
+--- /dev/null
++++ b/tests/ui/janitor.test.mjs
+@@ -0,0 +1,206 @@
++// Headless test for the Janitor's settings (janitor.js) and the timing inputs it
++// shares with the task form (schedules.js).
++//
++// Loads the REAL modules against a small DOM shim and stubbed app globals.
++
++import { readFileSync } from "node:fs";
++import { fileURLToPath } from "node:url";
++import { dirname, resolve } from "node:path";
++import assert from "node:assert/strict";
++
++const here = dirname(fileURLToPath(import.meta.url));
++const ui = (name) => readFileSync(resolve(here, "../../src/nightshift/assets/ui", name), "utf8");
++
++class Node {
++  constructor(tag = "div") {
++    Object.assign(this, { tag, children: [], dataset: {}, attrs: {}, on: {}, className: "", textContent: "", isConnected: true });
++    this.classList = { add() {}, contains: () => false, toggle() {} };
++  }
++  set innerHTML(v) { this.children = []; }
++  append(...kids) { this.children.push(...kids); }
++  addEventListener(type, fn) { this.on[type] = fn; }
++  setAttribute(k, v) { this.attrs[k] = v; }
++  querySelector() { return new Node(); }
++  scrollIntoView() { this.scrolled = true; }
++}
++const all = (n) => [n, ...(n.children || []).flatMap(all)];
++const textOf = (n) => all(n).map((x) => x.textContent).filter(Boolean).join(" ");
++const button = (n, text) => all(n).find((x) => x.tag === "button" && x.textContent === text);
++const settle = () => new Promise((r) => setTimeout(r, 0));
++
++const janitorState = (more = {}) => ({
++  on: true, unavailable: null, repo: "shop",
++  timing: {
++    schedule: "daily at 02:00", timezone: "UTC", active: true, paused_reason: null, paused_by: null,
++    rule: { mode: "at", time: "02:00", days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], month_day: null },
++    next: ["2026-12-26T02:00:00Z"], open_run: null, runs: [],
++  },
++  settings: { areas_per_run: 1, max_findings: 3, max_open: 20, auto_promote: false, finding_priority: null, instructions: "" },
++  limits: { areas_per_run: [1, 5], max_findings: [1, 10], max_open: [1, 100] },
++  inventory: { repo: "shop", rows: [] }, pace: null, open: { findings: 0, queued: 0 }, removed: 0, last_run: null,
++  ...more,
++});
++
++// `answers` are given to the changes sent, in order; the last one repeats.
++function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
++  const calls = [], asked = [], alerts = [], opened = [];
++  const globals = {
++    state: { activePlaylist: "side" },
++    LIBRARY_QUEUE: "__library__",
++    document: { createElement: (t) => new Node(t), createDocumentFragment: () => new Node("frag") },
++    getJSON: async () => data,
++    sendJSON: async (url, method, body) => {
++      if (url === "/api/schedules/preview") return { ok: true, data: { next: [] } };
++      calls.push([method, url, body]);
++      return answers.length > 1 ? answers.shift() : answers[0];
++    },
++    confirm: (q) => { asked.push(q); return yes; },
++    alert: (m) => alerts.push(m),
++    openPlaylistInfo: (name) => opened.push(name),
++    openTaskIn: (...a) => opened.push(a),
++    loadQueue: async () => {},
++    formatWhen: () => "2h ago",
++    metaGrid: (pairs) => { const n = new Node(); n.textContent = pairs.flat().join(" "); return n; },
++    markdownField: () => new Node(),
++    smallBadge: () => new Node(),
++    expando: () => ({ panel: new Node(), body: new Node() }),
++    labeledSegment: (_l, aria, locked, rerender, options) => {
++      const seg = new Node();
++      for (const [text, get, set] of options) {
++        const b = new Node("button");
++        b.textContent = text;
++        b.disabled = locked;
++        b.pick = () => { set(!get()); if (rerender) rerender(); };
++        seg.append(b);
++      }
++      return Object.assign(seg, { aria });
++    },
++    JANITOR_ID: "_janitor",
++    namedQueue: (q) => `?queue=${q || ""}`,
++  };
++  const api = new Function(...Object.keys(globals), `${ui("schedules.js")}
++    ${ui("janitor.js")}
++    return { janitorSection, janitorPace, saveJanitorDraft, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
++      page: () => janitorPage };`)(...Object.values(globals));
++  return { api, calls, asked, alerts, opened };
++}
++async function open(data, options, queue = "side") {
++  const h = harness(data, options);
++  const section = h.api.janitorSection(queue);
++  await settle();
++  const pick = (aria, text) => all(section).find((n) => n.aria === aria).children.find((b) => b.textContent === text);
++  return { ...h, section, pick };
++}
++
++const tests = [];
++const test = (name, fn) => tests.push([name, fn]);
++
++test("the pace is stated in the spec's words", () => {
++  const { janitorPace } = harness(janitorState()).api;
++  const pace = (areas, runs_per_day, days) =>
++    janitorPace({ inventory: { rows: Array(areas).fill({}) }, pace: { runs_per_day, days } });
++  assert.equal(pace(29, 4, 7.25), "29 areas, 4 runs a day: a full pass takes about 7 days");
++  assert.equal(pace(1, 1, 1), "1 area, 1 run a day: a full pass takes about 1 day");
++  assert.equal(pace(3, 0.5, 6), "3 areas, a run every 2 days: a full pass takes about 6 days");
++  assert.match(pace(0, 1, 0), /first run surveys/);
++});
++
++test("the switch is disabled, with the reason, when there is no repository", async () => {
++  const h = await open(janitorState({ on: false, unavailable: "This playlist has no repository." }));
++  assert.equal(h.pick("Janitor", "On").disabled, true);
++  assert.match(textOf(h.section), /This playlist has no repository\./);
++});
++
++test("Save sends only what changed", async () => {
++  const h = await open(janitorState());
++  assert.equal(await h.api.saveJanitorDraft(), null);
++  assert.deepEqual(h.calls, []);
++  Object.assign(h.api.page().draft, { max_findings: 5, finding_priority: 0 });
++  h.api.page().draft.repeat.time = "04:30";
++  await h.api.saveJanitorDraft();
++  assert.deepEqual(h.calls, [["PUT", "/api/janitor?queue=side",
++    { max_findings: 5, finding_priority: 0, schedule: "daily at 04:30" }]]);
++});
++
++test("a refused save returns the reason", async () => {
++  const h = await open(janitorState(), { answers: [{ ok: false, data: { error: "too many" } }] });
++  h.api.page().draft.max_open = 7;
++  assert.equal(await h.api.saveJanitorDraft(), "too many");
++  assert.equal(h.api.page().draft.max_open, 7, "the draft is kept");
++});
++
++test("the switch saves the draft before it acts", async () => {
++  const h = await open(janitorState({ on: false }));
++  h.api.page().draft.areas_per_run = 2;
++  h.pick("Janitor", "On").pick();
++  await settle();
++  assert.deepEqual(h.calls.map((c) => c[2]), [{ areas_per_run: 2 }, { on: true }]);
++});
++
++test("the auto-promote switch states how many findings it promotes", async () => {
++  const text = async (more) => textOf((await open(janitorState(more))).section);
++  assert.match(await text({ open: { findings: 4 } }), /Also promotes the 4 findings waiting now\./);
++  assert.match(await text({ open: { findings: 1 } }), /Also promotes the finding waiting now\./);
++  assert.doesNotMatch(await text(), /Also promotes/);
++});
++
++test("a failure links to the run and offers Resume, which asks before deleting it", async () => {
++  const failed = janitorState();
++  Object.assign(failed.timing, { active: false, paused_reason: "run failed", paused_by: "_janitor-run-1" });
++  const h = await open(failed, {
++    answers: [{ ok: false, data: { error: "x", failed_run: "_janitor-run-1" } }, { ok: true, data: janitorState() }],
++  });
++  await button(h.section, "Open the failed run").on.click();
++  assert.deepEqual(h.opened, [["_janitor-run-1", "side"]]);
++  await button(h.section, "Resume").on.click();
++  assert.match(h.asked[0], /still failed\. Delete it/);
++  assert.deepEqual(h.calls, [
++    ["POST", "/api/janitor/resume?queue=side", {}],
++    ["POST", "/api/janitor/resume?queue=side", { delete_failed_run: true }],
++  ]);
++  assert.equal(button(h.section, "Resume"), undefined);
++});
++
++test("another repository's inventory is asked about, then settled", async () => {
++  const h = await open(janitorState({ on: false }), {
++    answers: [{ ok: false, data: { error: "x", inventory_repo: "old" } }, { ok: true, data: janitorState() }],
++  });
++  h.pick("Janitor", "On").pick();
++  await settle();
++  assert.match(textOf(h.section), /The inventory describes old, but this playlist now uses shop\./);
++  await button(h.section, "Start a new inventory").on.click();
++  assert.deepEqual(h.calls[1][2], { on: true, new_inventory: true });
++  assert.doesNotMatch(textOf(h.section), /describes old/);
++});
++
++test("the Scheduled tab's row uses the Janitor's own endpoints", async () => {
++  const h = harness(janitorState());
++  await h.api.toggleJanitor({ active: true });
++  await h.api.toggleJanitor({ active: false, paused_reason: "operator" });
++  await h.api.toggleJanitor({ active: false, paused_reason: "run failed" });
++  assert.deepEqual(h.calls, [
++    ["PUT", "/api/janitor?queue=side", { on: false }],
++    ["PUT", "/api/janitor?queue=side", { on: true }],
++    ["POST", "/api/janitor/resume?queue=side", {}],
++  ]);
++  const labels = (item) => h.api.janitorMenu(item).map(([label]) => label);
++  assert.deepEqual(labels({ active: true }), ["Run now", "Edit…"]);
++  assert.deepEqual(labels({ active: false, paused_reason: "run failed" }), ["Run now", "Edit…", "Keep paused"]);
++});
++
++test("opening the Janitor's schedule leads to its section on the info page", async () => {
++  const h = harness(janitorState());
++  h.api.openScheduleDetail("_janitor");
++  assert.deepEqual(h.opened, ["side"]);
++  const section = h.api.janitorSection("side");
++  await settle();
++  assert.equal(section.scrolled, true);
++  h.api.openJanitor(null);
++  assert.equal(h.opened[1], "__library__");
++});
++
++for (const [name, fn] of tests) {
++  await fn();
++  console.log(`ok - ${name}`);
++}
++console.log(`\n${tests.length} passing`);

@@ -1,0 +1,1386 @@
+diff --git a/docs/user/configuration-reference.md b/docs/user/configuration-reference.md
+index b43ce04..d8344e4 100644
+--- a/docs/user/configuration-reference.md
++++ b/docs/user/configuration-reference.md
+@@ -168,6 +168,7 @@ The manager sends them to each worker at checkin, so changing them here changes
+ | `default_model` | `auto` | Model a brief inherits when it sets no `model:`. |
+ | `enhance_brief_model` | `anthropic/claude-sonnet-4-6` | Model for the enhance-on-create brief rewrite (a one-shot manager-side completion). |
+ | `planner_model` | `""` | Default model for a workflow's `planner` role (spec §3.2). Empty falls through to `default_model`. A brief's `planner_model:` and the queue's `workflow_models.planner` override it. |
++| `janitor_model` | `""` | Model for Janitor runs. Empty falls through to `default_model`. |
+ | `scheduled_models_allow` | (list) | Filter: only auto-schedule tasks pinned to these provider-qualified model ids (e.g. `claude-code/claude-sonnet-4-6`). The UI model dropdown is populated from live worker registrations, not this list. |
+ | `max_per_day` | `200` | Dispatch cap (daily-queue path). |
+ | `max_concurrent_queues` | `2` | Max queues served concurrently. |
+@@ -217,6 +218,7 @@ Governs the by-reference delivery of `docs:` / `attachments:` (see [Task documen
+ | `NIGHTSHIFT_DEFAULT_MODEL` | `default_model` |
+ | `NIGHTSHIFT_ENHANCE_MODEL` | `enhance_brief_model` |
+ | `NIGHTSHIFT_PLANNER_MODEL` | `planner_model` |
++| `NIGHTSHIFT_JANITOR_MODEL` | `janitor_model` |
+ | `NIGHTSHIFT_TASKS_REPO` | `tasks_repo` |
+ | `NIGHTSHIFT_WIP_REF_PREFIX` | `wip_ref_prefix` |
+ | `NIGHTSHIFT_QUARANTINE_THRESHOLD` | `quarantine_threshold` |
+diff --git a/src/nightshift/assets/prompts/janitor-report.md b/src/nightshift/assets/prompts/janitor-report.md
+new file mode 100644
+index 0000000..2ead175
+--- /dev/null
++++ b/src/nightshift/assets/prompts/janitor-report.md
+@@ -0,0 +1,44 @@
++## How to report
++
++Your checkout is thrown away when you finish, so change and commit nothing in it.
++Everything you want to keep goes in the directory `$OUTPUT_DIR`, named above.
++The file `FILED`, named above, lists the work already filed for this repo, one item per line.
++
++Write `$OUTPUT_DIR/report.json`:
++
++```json
++{
++  "rows": [
++    {"kind": "area", "name": "src/billing", "reviewed": "all", "note": "What you looked at and what you left over, in one or two sentences."}
++  ],
++  "add": [{"kind": "concept", "name": "price lookup"}],
++  "retire": [{"kind": "area", "name": "src/old"}]
++}
++```
++
++- `rows` has one entry for every row you were given, with the same `kind` and `name`, and a `note`.
++- If you reviewed only part of a row, set `"reviewed": "part"` and add `"split"`, the rows that replace it.
++  Mark the parts you did review: `"split": [{"kind": "area", "name": "src/billing/tax", "reviewed": true}, {"kind": "area", "name": "src/billing/refunds"}]`.
++- `add` lists new rows worth reviewing later, and may be left out.
++- `retire` lists rows whose subject no longer exists, and may be left out.
++  A row you were given that no longer exists goes here instead of in `rows`.
++- For a survey, `add` lists the whole inventory, `rows` is empty, and there are no findings.
++
++Write each finding as its own file, `$OUTPUT_DIR/findings/1-<name>.md`, `2-<name>.md` and so on, the most harmful first:
++
++```markdown
++---
++title: One line saying what to change
++locations: src/billing/price.py:40-62, src/api/quote.py:118
++needs_decision: true
++---
++
++The brief.
++```
++
++- `title` and `locations` are required, and each location is `file:line` or `file:line-line`.
++- Leave `needs_decision` out unless the operator must decide something first.
++- Any other key is ignored.
++
++If a row is missing, there are more findings than allowed, or a finding lacks a title or a location, the whole report is refused and the run fails.
++Read your files back before you finish.
+diff --git a/src/nightshift/assets/prompts/janitor.md b/src/nightshift/assets/prompts/janitor.md
+new file mode 100644
+index 0000000..5a7d61c
+--- /dev/null
++++ b/src/nightshift/assets/prompts/janitor.md
+@@ -0,0 +1,42 @@
++# Janitor
++
++This codebase is built by a task queue where each task sees only its own slice, so the same concept gets reimplemented more than once and weak code goes unnoticed.
++You find that and report it.
++You fix nothing: your checkout is discarded, and only your report is kept.
++
++**Sweep.**
++Review the rows you were given, and only those.
++One row deep beats the codebase shallow.
++If a row is too big for one run, review a coherent part of it and split the row, so that the rest stays unreviewed.
++Read the list of work already filed first.
++Do not report anything on it again, including findings the operator removed.
++
++**`concept` rows: drift.**
++- Search for the concept's name and known identifiers (tables, functions, endpoints) across the repo.
++- Use `git log -S '<key symbol>'` to find independent commits. The signature of drift is several commits, days apart, each a minimal "make X work" slice.
++- Compare the implementations: same defaults, same validation? Does one duplicate inline what another gets from a helper, or assume what another creates?
++- Ask whether a reframing deletes the duplication, and whether silent fallbacks are papering over an invariant.
++
++**`area` rows: code and its tests.**
++- Duplicates of something that already exists elsewhere, especially against the repo's own guidance on where things go.
++- Dead code: nothing calls it, checked by a search that includes string and dynamic references.
++- Code that hides faults: swallowed exceptions, silent defaults, stale comments that contradict the code.
++- Functions or files that have grown past one clear job.
++- Weak tests: assertions that cannot fail, mocks of the very thing under test, tests that pin implementation detail, and risky logic with no test.
++
++**What counts.**
++Style preferences are not findings.
++Every finding needs `file:line` evidence that you read yourself, and a concrete harm: a bug it causes or will cause, or work it makes harder.
++A clean sweep is a valid result; never stretch a finding to fill the quota.
++Report the most harmful first, up to the limit, and name anything left over in the row's note.
++
++**Writing a finding.**
++Write it as a task for an agent that has none of your context.
++Give the evidence, the harm and a **Suggested direction**: a direction, not a prescribed diff.
++Say what you could not check.
++When the fix needs a decision from the operator, such as which implementation becomes canonical or a schema or API change, set `needs_decision: true` and open with the question and your recommended answer.
++
++**Survey.**
++If you were asked for a survey, review nothing.
++List what is worth reviewing: each main directory of code as an `area`, and each domain idea that appears in several places as a `concept`.
++Make each row small enough for one run, and put the riskiest first.
+diff --git a/src/nightshift/config/manager.py b/src/nightshift/config/manager.py
+index 3c00860..164234d 100644
+--- a/src/nightshift/config/manager.py
++++ b/src/nightshift/config/manager.py
+@@ -123,6 +123,13 @@ class OperatorConfig:
+             "through to the default model."),
+         apply="restart", env="NIGHTSHIFT_PLANNER_MODEL",
+         validate="model_id_or_keyword"))
++    janitor_model: str = field(default="", metadata=meta(
++        category="Models", label="Janitor model",
++        desc=(
++            "Model for Janitor runs, which review a playlist's repo on a "
++            "schedule. Empty uses the default model."),
++        apply="restart", env="NIGHTSHIFT_JANITOR_MODEL",
++        validate="model_id_or_keyword"))
+     scheduled_models_allow: tuple[str, ...] = field(
+         default=("claude-code/claude-sonnet-4-6", "claude-code/claude-opus-4-8"),
+         metadata=meta(
+@@ -394,6 +401,10 @@ def load_manager_settings(workspace: Path) -> ManagerSettings:
+             os.environ.get("NIGHTSHIFT_PLANNER_MODEL")
+             or data.get("planner_model")
+             or ""),
++        janitor_model=(
++            os.environ.get("NIGHTSHIFT_JANITOR_MODEL")
++            or data.get("janitor_model")
++            or ""),
+         landing_mode=landing_mode,
+         rendezvous_remote=rendezvous_remote,
+         wip_ref_prefix=wip_ref_prefix,
+@@ -469,6 +480,7 @@ class ManagerConfig:
+     enhance_brief_model: str = _DEFAULT_OPERATOR.enhance_brief_model
+     claude_billing: str = _DEFAULT_OPERATOR.claude_billing
+     planner_model: str = _DEFAULT_OPERATOR.planner_model
++    janitor_model: str = _DEFAULT_OPERATOR.janitor_model
+     shared_secret: str | None = _DEFAULT_SETTINGS.shared_secret
+     dsn: str | None = _DEFAULT_SETTINGS.dsn
+     tasks_repo: str = _DEFAULT_OPERATOR.tasks_repo
+@@ -495,6 +507,7 @@ def load_manager_config(workspace: Path) -> ManagerConfig:
+         enhance_brief_model=settings.operator.enhance_brief_model,
+         claude_billing=settings.operator.claude_billing,
+         planner_model=settings.operator.planner_model,
++        janitor_model=settings.operator.janitor_model,
+         shared_secret=settings.shared_secret,
+         dsn=settings.dsn,
+         tasks_repo=settings.operator.tasks_repo,
+@@ -537,6 +550,7 @@ def save_manager_settings(workspace: Path, settings: ManagerSettings) -> None:
+         "enhance_brief_model": settings.operator.enhance_brief_model,
+         "claude_billing": settings.operator.claude_billing,
+         "planner_model": settings.operator.planner_model,
++        "janitor_model": settings.operator.janitor_model,
+         "scheduled_models_allow": list(settings.operator.scheduled_models_allow),
+         "max_per_day": settings.operator.max_per_day,
+         "max_concurrent_queues": settings.operator.max_concurrent_queues,
+diff --git a/src/nightshift/janitor.py b/src/nightshift/janitor.py
+index 3680f3d..7a23ebe 100644
+--- a/src/nightshift/janitor.py
++++ b/src/nightshift/janitor.py
+@@ -77,14 +77,21 @@ def _settings_path(tasks_root: Path, tasks_rel: str) -> Path:
+     return tasks_root / tasks_rel / schedules.SCHEDULES_DIR / f"{JANITOR_ID}.md"
+ 
+ 
++class DamagedFile(ValueError):
++    """A janitor file that cannot be read, so that nothing overwrites it."""
++
++
+ def _read_json(path: Path) -> dict[str, Any]:
+     """An absent file is empty. A damaged one raises: treating it as empty would
+     let the next write destroy an inventory or a list of removed findings."""
+     if not path.exists():
+         return {}
+-    data = json.loads(path.read_text())
++    try:
++        data = json.loads(path.read_text())
++    except ValueError as exc:
++        raise DamagedFile(f"{path.name} is not valid JSON: {exc}") from exc
+     if not isinstance(data, dict):
+-        raise ValueError(f"{path.name} is not a JSON object")
++        raise DamagedFile(f"{path.name} is not a JSON object")
+     return data
+ 
+ 
+@@ -553,7 +560,14 @@ def work_block(
+ 
+ 
+ def persisted_block(block: dict[str, Any]) -> dict[str, Any]:
+-    return {key: block[key] for key in ("rows", "survey", "max_findings")}
++    """What an attempt remembers of :func:`work_block`."""
++    kept = {key: block[key] for key in ("rows", "survey", "max_findings")}
++    return {"kind": "janitor", **kept}
++
++
++def attempt_block(stored: dict[str, Any] | None) -> dict[str, Any] | None:
++    """:func:`persisted_block` read back, or None for any other kind of run."""
++    return stored if stored and stored.get("kind") == "janitor" else None
+ 
+ 
+ # --------------------------------------------------------------------------- #
+@@ -592,10 +606,7 @@ def read_report(directory: Path) -> dict[str, Any]:
+     path = directory / "report.json"
+     if not path.is_file():
+         raise ValueError("the run wrote no report.json")
+-    try:
+-        data = _read_json(path)
+-    except ValueError as exc:
+-        raise ValueError(f"report.json is not valid: {exc}") from exc
++    data = _read_json(path)
+     briefs = sorted((directory / "findings").glob("*.md"))
+     return {**data, "findings": [p.read_text(errors="replace") for p in briefs]}
+ 
+@@ -728,6 +739,8 @@ def record(
+     The order of the writes covers a crash between them. Findings not yet in the
+     index are leftovers, cleared by the next attempt; rows are marked reviewed
+     last, so at worst a row is reviewed again."""
++    if not _settings_path(tasks_root, tasks_rel).is_file():
++        raise ValueError("the playlist no longer has a Janitor")
+     index = _index(tasks_root, tasks_rel)
+     recorded = index.get("recorded") or {}
+     auto = read_settings(tasks_root, tasks_rel).auto_promote
+diff --git a/src/nightshift/lifecycle.py b/src/nightshift/lifecycle.py
+index 5bcaa25..bcef463 100644
+--- a/src/nightshift/lifecycle.py
++++ b/src/nightshift/lifecycle.py
+@@ -297,6 +297,8 @@ class Outcome(Telemetry):
+     # wire stays byte-compatible (absent in JSON ⇒ None).
+     document: str | None = None
+     signal: str | None = None
++    # A Janitor run's report (see janitor.check_report); None on other runs.
++    janitor: dict[str, Any] | None = None
+     # Cross-machine landing (transport B): the WIP ref the worker published its
+     # validated branch to, and the branch tip SHA the manager re-verifies after
+     # fetching. Both None when co-located (no rendezvous remote configured).
+@@ -459,6 +461,7 @@ class SubmitPolicy:
+     auto_resolve: bool = False            # cfg.auto_resolve
+     pr_mode: bool = False                 # effective landing mode is PR
+     no_change_ok: bool = False            # a run that changes nothing succeeded
++    janitor: bool = False                 # a Janitor run: record its report
+     # Workflow step context (None on non-workflow submits). When set,
+     # ``on_submit`` delegates to ``on_workflow_step``.
+     workflow_step: WorkflowStepPolicy | None = None
+@@ -565,6 +568,7 @@ class GitPhase(Enum):
+     LAND = auto()           # landable branch: full land()
+     ADOPT_CHECK = auto()    # nothing landable: cheap adopt-or-nothing detection
+     HARVEST_SPLIT = auto()  # decomposition run: harvest subtask briefs
++    RECORD_JANITOR = auto()  # Janitor run: write its findings and inventory
+ 
+ 
+ class LandKind(StrEnum):
+diff --git a/src/nightshift/manager/api_worker.py b/src/nightshift/manager/api_worker.py
+index 9f1dd19..40b1e8d 100644
+--- a/src/nightshift/manager/api_worker.py
++++ b/src/nightshift/manager/api_worker.py
+@@ -42,8 +42,8 @@ from typing import Any, assert_never
+ from fastapi import Depends, FastAPI, Header, HTTPException
+ from fastapi.responses import JSONResponse
+ 
++from nightshift import janitor, repos
+ from nightshift import playlists as playlists_mod
+-from nightshift import repos
+ from nightshift.config.manager import ManagerConfig
+ from nightshift.events import new_run_id
+ from nightshift.git.executor import ExecutorPool
+@@ -125,6 +125,7 @@ from nightshift.task_files import (
+     write_artifact,
+ )
+ from nightshift.transitions import (
++    on_janitor_result,
+     on_land_enqueued,
+     on_land_result,
+     on_split_result,
+@@ -165,6 +166,18 @@ _DOCUMENT_MAX_BYTES = 256 * 1024
+ DOCUMENT_CAP_CEILING_BYTES = 5 * 1024 * 1024
+ 
+ 
++def _refused(body: SubmitBody, reason: str) -> SubmitBody:
++    """The submit as a failed attempt, for a result that cannot be used."""
++    return body.model_copy(update={
++        "status": RunStatus.ERROR,
++        "failure_kind": FailureKind.WORKER_ERROR,
++        "failure_reason": reason,
++        "result_line": reason,
++        "document": None,
++        "janitor": None,
++    })
++
++
+ def _build_workflow_step_policy(
+     workflows: dict[str, Any],
+     attempt_workflow: dict[str, Any] | None,
+@@ -321,6 +334,21 @@ def register_worker_api(
+         delete_artifacts(tasks_root, task, tasks_rel)
+         commit_tasks(tasks_root, f"nightshift: workflow reset {task}")
+ 
++    def _record_janitor_job(
++        queue: str | None, task: str, run_id: str,
++        block: dict[str, Any], report: janitor.Report,
++    ) -> None:
++        """Write a Janitor run's findings and inventory in one commit. It is safe
++        to repeat, so it runs before the attempt is marked finished."""
++        tasks_rel = playlists_mod.tasks_rel(queue)
++        janitor.record(
++            tasks_root, tasks_rel, run_id=run_id, task=task,
++            block=block, report=report, now=datetime.now(UTC),
++        )
++        commit_tasks(
++            tasks_root, f"nightshift: janitor report {task}", pathspecs=(tasks_rel,)
++        )
++
+     def _task_is_failed_in_frontmatter(queue: str | None, task: str) -> bool:
+         """Check if a task is currently marked ``failed: true`` in frontmatter."""
+         tasks_rel = playlists_mod.tasks_rel(queue)
+@@ -412,6 +440,13 @@ def register_worker_api(
+                     blocked_reason=exc.reason,
+                 )
+             return None
++        except janitor.DamagedFile as exc:
++            # A damaged janitor file: nothing can be reviewed until it is mended.
++            with contextlib.suppress(Exception):
++                await store.set_task_state(
++                    queue, task, TaskHoldKind.BLOCKED, blocked_reason=str(exc),
++                )
++            return None
+         # Persist a fresh ``docs_pin`` when resolution rewrote it. The pin
+         # rides the same tasks-repo executor lane as the workflow cursor,
+         # then is stripped from the order so the wire stays clean.
+@@ -432,6 +467,10 @@ def register_worker_api(
+             {k: v for k, v in wf_block.items() if k != "artifacts"}
+             if wf_block else None
+         )
++        # A Janitor run keeps what it was asked to review in the same column, so
++        # its report can be checked after a manager restart.
++        if "janitor" in order["config"]:
++            wf_persisted = janitor.persisted_block(order["config"]["janitor"])
+         attempt = await store.create_attempt(
+             run_id,
+             task=task,
+@@ -517,7 +556,7 @@ def register_worker_api(
+         )
+         cands = build_candidates(
+             tasks_root, queue, default_model=cfg.default_model,
+-            workflow_resolver=resolver,
++            janitor_model=cfg.janitor_model, workflow_resolver=resolver,
+         )
+         cand = next((c for c in cands if c.task == body.task), None)
+         if cand is None or cand.workflow_error is not None:
+@@ -600,7 +639,7 @@ def register_worker_api(
+         candidates_by_queue = {
+             q: build_candidates(
+                 tasks_root, q, default_model=cfg.default_model,
+-                workflow_resolver=workflow_resolver,
++                janitor_model=cfg.janitor_model, workflow_resolver=workflow_resolver,
+             )
+             for q in _all_queues()
+             if queue_label(q) not in queue_pauses and queue_label(q) not in exclude
+@@ -726,6 +765,7 @@ def register_worker_api(
+             priorities=body.priorities,
+             models=body.models,
+             mcps=body.mcps,
++            janitor=body.janitor,
+         )
+         chosen = pick_next(
+             candidates_by_queue,
+@@ -827,13 +867,16 @@ def register_worker_api(
+                 f"doc step document exceeds {_DOCUMENT_MAX_BYTES} bytes "
+                 f"({len(body.document.encode('utf-8'))} bytes)"
+             )
+-            body = body.model_copy(update={
+-                "status": RunStatus.ERROR,
+-                "failure_kind": FailureKind.WORKER_ERROR,
+-                "failure_reason": over,
+-                "result_line": over,
+-                "document": None,
+-            })
++            body = _refused(body, over)
++        # A Janitor run's report is checked against what the run was asked to do,
++        # as stored on its attempt: the inventory may have changed since.
++        sweep = janitor.attempt_block(run.get("workflow"))
++        report: janitor.Report | None = None
++        if sweep is not None and body.status is RunStatus.COMPLETED:
++            try:
++                report = janitor.check_report(body.janitor, sweep)
++            except ValueError as exc:
++                body = _refused(body, str(exc))
+         # An undeclared signal is honored by nobody — trace it (spec §7.3
+         # "logged and ignored"); ``route()`` already falls through to ``next``.
+         if (
+@@ -866,6 +909,7 @@ def register_worker_api(
+             no_change_ok=(
+                 meta.get("kind") == RUN_KIND and meta.get("no_change") != "failure"
+             ),
++            janitor=sweep is not None,
+             workflow_step=workflow_step_policy,
+         )
+         ref = AttemptRef(id=run_id, queue=queue, task=body.task)
+@@ -1004,6 +1048,18 @@ def register_worker_api(
+                     if policy.workflow_step is not None
+                     else on_split_result(ref, body, created)
+                 )
++            case GitPhase.RECORD_JANITOR:
++                assert sweep is not None and report is not None
++                try:
++                    await _run_tasks_repo_job(_executors, tasks_repo, partial(
++                        _record_janitor_job, queue, body.task, run_id, sweep, report,
++                    ))
++                    t = on_janitor_result(ref, body, policy)
++                except ValueError as exc:
++                    # The Janitor's files are damaged, or went with the playlist.
++                    failed = on_submit(ref, _refused(body, str(exc)), policy)
++                    assert isinstance(failed, Transition)
++                    t = failed
+             case GitPhase.ADOPT_CHECK:
+                 # Nothing landable: the cheap adopt-or-nothing detection (never
+                 # an origin sync or squash attempt). Its adopt path applies
+diff --git a/src/nightshift/manager/reconciler.py b/src/nightshift/manager/reconciler.py
+index 9eb4d1a..724b98f 100644
+--- a/src/nightshift/manager/reconciler.py
++++ b/src/nightshift/manager/reconciler.py
+@@ -63,8 +63,8 @@ from functools import partial
+ from pathlib import Path
+ from typing import Any
+ 
++from nightshift import janitor, repos, schedules
+ from nightshift import playlists as playlists_mod
+-from nightshift import repos, schedules
+ from nightshift.auto_import import (
+     auto_import_repos,
+     imported_brief_text,
+@@ -1018,9 +1018,8 @@ class Reconciler:
+         elif item.due_slot(now) is not None:
+             # With a run still open this only completes a record a crash cut
+             # short; otherwise fire() leaves the position where it is.
+-            change = partial(
+-                schedules.fire, self._tasks_root, tasks_rel, item.id, now
+-            )
++            fire = janitor.fire if item.id == schedules.JANITOR_ID else schedules.fire
++            change = partial(fire, self._tasks_root, tasks_rel, item.id, now)
+             message = f"nightshift: queue scheduled run of {item.id}"
+         else:
+             return
+@@ -1051,7 +1050,10 @@ class Reconciler:
+         reg = self._registry()
+         pauses = await store.queue_pauses()
+         candidates_by_queue: dict[str | None, list[TaskCandidate]] = {
+-            q: build_candidates(self._tasks_root, q, default_model=self._cfg.default_model)
++            q: build_candidates(
++                self._tasks_root, q, default_model=self._cfg.default_model,
++                janitor_model=self._cfg.janitor_model,
++            )
+             for q in self._all_queues()
+             if queue_label(q) not in pauses
+         }
+@@ -1086,6 +1088,7 @@ class Reconciler:
+             candidates_by_queue,
+             available_models=available_models,
+             available_mcps=available_mcps,
++            janitor_available=await reg.janitor_available(),
+             dedication=dedication,
+             online_workers=online_workers,
+         )
+diff --git a/src/nightshift/manager/registry.py b/src/nightshift/manager/registry.py
+index 5cfc93a..60872dc 100644
+--- a/src/nightshift/manager/registry.py
++++ b/src/nightshift/manager/registry.py
+@@ -98,6 +98,10 @@ class Registry:
+             out.update(str(m) for m in (w.get("mcps") or []))
+         return out
+ 
++    async def janitor_available(self) -> bool:
++        """Can any non-offline worker do a Janitor run?"""
++        return any(w["meta"].get("janitor") for w in await self._live_workers())
++
+     async def online_worker_ids(self) -> set[str]:
+         """Ids of every non-offline worker (for queue-dedication liveness)."""
+         return {w["id"] for w in await self._live_workers()}
+diff --git a/src/nightshift/manager/scheduler.py b/src/nightshift/manager/scheduler.py
+index 55ef47e..4627bbf 100644
+--- a/src/nightshift/manager/scheduler.py
++++ b/src/nightshift/manager/scheduler.py
+@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Protocol
+ 
+-from nightshift import playlists, repos
++from nightshift import janitor, playlists, repos
+ from nightshift.spawn_daily import load_queue_config, split_frontmatter, task_priority
+ from nightshift.task_files import live_ordered_queue
+ 
+@@ -107,6 +107,8 @@ class TaskCandidate:
+     workflow: str | None = None
+     workflow_step: str | None = None
+     workflow_error: str | None = None
++    # A Janitor run: only a worker that knows how to do one may take it.
++    janitor: bool = False
+ 
+     @property
+     def label(self) -> str:
+@@ -135,6 +137,7 @@ class WorkerFilter:
+     priorities: list[int] | None = None
+     models: list[str] | None = None
+     mcps: list[str] | None = None
++    janitor: bool = False
+ 
+     def _model_ok(self, cand: TaskCandidate) -> bool:
+         if is_agnostic_model(cand.model):
+@@ -167,6 +170,8 @@ class WorkerFilter:
+             return False
+         if not self._mcps_ok(cand):
+             return False
++        if cand.janitor and not self.janitor:
++            return False
+         return True
+ 
+ 
+@@ -231,6 +236,7 @@ def build_candidates(
+     queue: str | None,
+     *,
+     default_model: str = "auto",
++    janitor_model: str = "",
+     workflow_resolver: WorkflowResolver | None = None,
+ ) -> list[TaskCandidate]:
+     """Read a queue's runnable tasks (in execution order) into candidates.
+@@ -261,7 +267,11 @@ def build_candidates(
+         except repos.RepoConfigError as err:
+             repo_error = str(err)
+ 
+-        model = _normalize_model(meta, default_model)
++        janitor_run = janitor.is_run(meta)
++        model = (
++            janitor_model or default_model if janitor_run
++            else _normalize_model(meta, default_model)
++        )
+         workflow: str | None = None
+         workflow_step: str | None = None
+         workflow_error: str | None = None
+@@ -290,6 +300,7 @@ def build_candidates(
+                 workflow=workflow,
+                 workflow_step=workflow_step,
+                 workflow_error=workflow_error,
++                janitor=janitor_run,
+             )
+         )
+     return out
+@@ -374,6 +385,7 @@ def unroutable(
+     *,
+     available_models: set[str],
+     available_mcps: set[str],
++    janitor_available: bool = False,
+     dedication: dict[str, list[str]] | None = None,
+     online_workers: set[str] | None = None,
+ ) -> list[tuple[TaskCandidate, str]]:
+@@ -384,6 +396,7 @@ def unroutable(
+ 
+     * its pinned model is advertised by no live worker, or
+     * a connector it requires is advertised by no live worker, or
++    * it is a Janitor run and no live worker supports those, or
+     * its queue is dedicated to worker(s) that are all offline.
+ 
+     ``auto``/``max`` candidates are never unroutable on the model axis.
+@@ -400,6 +413,8 @@ def unroutable(
+                 and cand.model.strip().lower() not in avail_models
+             ):
+                 reason = _no_capable_worker_reason("model", cand.model)
++            elif cand.janitor and not janitor_available:
++                reason = _no_capable_worker_reason("feature", "janitor")
+             else:
+                 missing = [
+                     m for m in cand.required_mcps if m.strip().lower() not in avail_mcps
+diff --git a/src/nightshift/manager/wire.py b/src/nightshift/manager/wire.py
+index 02cc4c4..dd96e9b 100644
+--- a/src/nightshift/manager/wire.py
++++ b/src/nightshift/manager/wire.py
+@@ -47,6 +47,8 @@ class PollBody(BaseModel):
+     # whose required MCP set is a subset of ``mcps``.
+     models: list[str] | None = None
+     mcps: list[str] | None = None
++    # Sent by workers that know how to do a Janitor run.
++    janitor: bool = False
+     exclude_queues: list[str] | None = None
+ 
+ 
+diff --git a/src/nightshift/manager/work_orders.py b/src/nightshift/manager/work_orders.py
+index 8fe7979..bc1bb19 100644
+--- a/src/nightshift/manager/work_orders.py
++++ b/src/nightshift/manager/work_orders.py
+@@ -11,6 +11,7 @@ from collections.abc import Iterable
+ from pathlib import Path
+ from typing import Any
+ 
++from nightshift import janitor
+ from nightshift import playlists as playlists_mod
+ from nightshift.config.manager import ManagerConfig
+ from nightshift.docs_resolve import (
+@@ -237,6 +238,16 @@ def build_work_order(
+             # The step's max_turns overrides the inherited blob value.
+             config_blob["max_turns"] = step_max_turns(step, config_blob["max_turns"])
+ 
++    # Janitor run: the manager picks what to review and says what is already
++    # filed. The standing instructions ride along, like a workflow prompt, so an
++    # operator's copy reaches every worker.
++    if janitor.is_run(meta):
++        config_blob["model"] = cfg.janitor_model or cfg.default_model
++        config_blob["janitor"] = janitor.work_block(
++            tasks_root, tasks_rel, repo,
++            resolve_prompt_text(workspace, "janitor.md") or "",
++        )
++
+     # Docs resolution pass (spec §3.1 / plan phase 2). A task with neither
+     # ``docs:`` nor ``attachments:`` in frontmatter must produce a work order
+     # byte-identical to today — ``resolve_task_docs`` returns an empty result
+diff --git a/src/nightshift/prompts.py b/src/nightshift/prompts.py
+index 7ccf292..4b5d1e0 100644
+--- a/src/nightshift/prompts.py
++++ b/src/nightshift/prompts.py
+@@ -11,6 +11,7 @@ import os
+ import re
+ import shutil
+ from pathlib import Path
++from typing import Any
+ 
+ from nightshift._paths import asset
+ 
+@@ -165,6 +166,35 @@ def build_doc_prompt(
+     return f"{header}\n{prompt_body}"
+ 
+ 
++def build_janitor_prompt(
++    block: dict[str, Any], *, files: dict[str, str], output_dir: str,
++    doc_files: list[dict] | None = None,
++) -> str:
++    """Build a Janitor run's prompt: what to review, the standing instructions
++    and the playlist's own, both from the work order, and the report format.
++
++    The format is this worker's own asset and not part of the instructions,
++    because the check of the report is this version's too."""
++    if block["survey"]:
++        asked = "The inventory is empty. Do a **survey**.\n"
++    else:
++        asked = "Review these rows of the inventory, and only these:\n\n"
++        for row in block["rows"]:
++            asked += f"- {row['kind']} `{row['name']}`"
++            asked += f" (last time: {row['note']})\n" if row.get("note") else "\n"
++        asked += f"\nReport at most {block['max_findings']} finding(s).\n"
++    extra = str(block.get("instructions") or "").strip()
++    parts = [
++        _artifact_header(files) + _docs_header(doc_files)
++        + f"The OUTPUT_DIR variable is: {output_dir}\n",
++        f"## This run\n\n{asked}",
++        str(block["prompt_text"]).strip() + "\n",
++        f"## Extra instructions for this playlist\n\n{extra}\n" if extra else "",
++        asset("prompts", "janitor-report.md").read_text(),
++    ]
++    return "\n".join(part for part in parts if part)
++
++
+ def build_claude_argv(
+     prompt: str,
+     model: str,
+diff --git a/src/nightshift/transitions.py b/src/nightshift/transitions.py
+index 8de5d11..7d46f8c 100644
+--- a/src/nightshift/transitions.py
++++ b/src/nightshift/transitions.py
+@@ -12,6 +12,7 @@ HTTP; every policy input arrives via
+ 
+ from __future__ import annotations
+ 
++from dataclasses import replace
+ from typing import Any, assert_never
+ 
+ from nightshift.lifecycle import (
+@@ -360,6 +361,8 @@ def on_submit(
+         case RunStatus.ERROR:
+             return _error_transition(ref, outcome, policy)
+         case RunStatus.COMPLETED:
++            if policy.janitor:
++                return GitPhase.RECORD_JANITOR
+             if policy.split and not outcome.landable:
+                 return GitPhase.HARVEST_SPLIT
+             if outcome.landable:
+@@ -471,6 +474,14 @@ def _no_change_transition(
+     )
+ 
+ 
++def on_janitor_result(
++    ref: AttemptRef, outcome: Outcome, policy: SubmitPolicy
++) -> Transition:
++    """A Janitor run whose report is recorded. It never lands anything, so it
++    finishes as a run that rightly changed nothing."""
++    return _no_change_transition(ref, outcome, replace(policy, no_change_ok=True))
++
++
+ def _landed_transition(
+     ref: AttemptRef, outcome: Outcome, land: LandOutcome, policy: SubmitPolicy
+ ) -> Transition:
+diff --git a/src/nightshift/worker/client.py b/src/nightshift/worker/client.py
+index 96563ec..2edce22 100644
+--- a/src/nightshift/worker/client.py
++++ b/src/nightshift/worker/client.py
+@@ -72,6 +72,7 @@ class ManagerClient:
+                 "priorities": priorities,
+                 "models": models,
+                 "mcps": mcps,
++                "janitor": True,  # this version can do Janitor runs
+                 "exclude_queues": exclude_queues,
+             },
+         )
+diff --git a/src/nightshift/worker/execute.py b/src/nightshift/worker/execute.py
+index 4b6967f..f5b80af 100644
+--- a/src/nightshift/worker/execute.py
++++ b/src/nightshift/worker/execute.py
+@@ -18,12 +18,15 @@ Outcomes (the unified :class:`nightshift.lifecycle.Outcome`):
+ 
+ from __future__ import annotations
+ 
++import shutil
+ from collections.abc import Callable
++from dataclasses import dataclass
++from pathlib import Path
+ from typing import Any
+ 
+-from nightshift import playlists, repos
++from nightshift import janitor, playlists, repos
+ from nightshift.docs_resolve import DocumentUnavailable
+-from nightshift.git import GitError
++from nightshift.git import GitError, GitRunner
+ from nightshift.git.transport import prepare_worktree_base, publish_task_branch
+ from nightshift.git.worktrees import has_commits as worktree_has_commits
+ from nightshift.git.worktrees import setup_worktree, teardown_worktree
+@@ -36,6 +39,7 @@ from nightshift.preflight import (
+ )
+ from nightshift.prompts import (
+     build_doc_prompt,
++    build_janitor_prompt,
+     build_prompt,
+     extract_blocked_reason,
+     extract_result_line,
+@@ -179,10 +183,80 @@ def _finish_landable(
+     )
+ 
+ 
+-def _execute_doc_step(
++@dataclass(frozen=True)
++class _ReadOnlyRun:
++    """What differs between the runs that return a document instead of commits."""
++
++    what: str                 # names the run in log and error lines
++    files: dict[str, str]     # texts the agent gets beside its brief
++    output: str               # suffix of the output path; a directory if no "."
++    prompt: Callable[..., str]
++    # (output path, commit, signal) -> Outcome fields; ValueError if unusable.
++    read: Callable[[Path, str, str | None], dict[str, Any]]
++
++
++def _doc_step(task: str, workflow: dict[str, Any]) -> _ReadOnlyRun:
++    """A workflow doc step (spec §7.1): one markdown document."""
++    def prompt(*, task_file: str, files: dict[str, str], output: str, doc_files: Any) -> str:
++        return build_doc_prompt(
++            task,
++            prompt_asset=workflow["prompt"],
++            task_file=task_file,
++            artifact_files=files,
++            output_file=output,
++            prompt_text=workflow.get("prompt_text"),
++            doc_files=doc_files,
++        )
++
++    def read(path: Path, commit: str, signal: str | None) -> dict[str, Any]:
++        document = path.read_text(errors="replace") if path.is_file() else ""
++        if not document.strip():
++            raise ValueError("doc step produced no document")
++        line = f"doc step '{workflow.get('step', '')}' produced '{workflow.get('output', '')}'"
++        if signal:
++            line += f" (signal: {signal})"
++        return {"result_line": line, "document": document, "signal": signal}
++
++    return _ReadOnlyRun(
++        "doc step", workflow.get("artifacts") or {}, "output.md", prompt, read
++    )
++
++
++def _janitor_run(block: dict[str, Any]) -> _ReadOnlyRun:
++    """A Janitor run: a report and its findings, in a directory. It is checked
++    here as well as by the manager, so a mistake shows in this run's log."""
++    filed = "\n".join(
++        f"- [{item['state']}] {item['title']}"
++        + (f" ({', '.join(item['locations'])})" if item["locations"] else "")
++        for item in block["filed"]
++    )
++
++    def prompt(*, task_file: str, files: dict[str, str], output: str, doc_files: Any) -> str:
++        return build_janitor_prompt(
++            block, files=files, output_dir=output, doc_files=doc_files
++        )
++
++    def read(path: Path, commit: str, signal: str | None) -> dict[str, Any]:
++        report = {**janitor.read_report(path), "commit": commit}
++        janitor.check_report(report, block)
++        shutil.rmtree(path, ignore_errors=True)
++        found = len(report["findings"])
++        line = (
++            f"survey: {len(report['add'])} rows" if block["survey"]
++            else f"reviewed {', '.join(r['name'] for r in block['rows'])}: "
++            f"{found} finding{'' if found == 1 else 's'}"
++        )
++        return {"result_line": line, "janitor": report}
++
++    return _ReadOnlyRun(
++        "janitor run", {"filed": filed or "Nothing."}, "output", prompt, read
++    )
++
++
++def _execute_read_only(
+     cfg: WorkerConfig,
+     order: dict[str, Any],
+-    workflow: dict[str, Any],
++    run: _ReadOnlyRun,
+     *,
+     repo: str,
+     task: str,
+@@ -198,43 +272,44 @@ def _execute_doc_step(
+     fail: Callable[..., Outcome],
+     on_session: Callable[[str], None] | None = None,
+ ) -> Outcome:
+-    """Run a workflow doc step (spec §7.1): a throwaway read-only worktree at
+-    ``base_ref``, torn down **unconditionally**. The agent explores and writes
+-    one markdown document to ``$OUTPUT_FILE``; nothing is validated, published,
+-    or landed. Returns a completed Outcome carrying the document + any signal,
+-    or a typed failure."""
++    """Run a workflow doc step or a Janitor run: a throwaway read-only worktree
++    at ``base_ref``, torn down **unconditionally**. The agent explores and writes
++    its result to the output path; nothing is validated, published, or landed.
++    Returns a completed Outcome carrying the result, or a typed failure."""
+     from nightshift.backends import CONFIG_FAILED, LAUNCH_FAILED, WorkerSpec
+ 
+     workspace = cfg.workspace
+ 
+-    # Tool-capable backends only — a doc step needs an agent that explores a
++    # Tool-capable backends only — the run needs an agent that explores a
+     # worktree and writes a file (spec §7.1). A tool-less backend is an
+     # environment failure (RETRY_ELSEWHERE), not a burned attempt.
+     if not getattr(backend, "tool_capable", False):
+         return fail(
+             FailureKind.BACKEND_UNAVAILABLE,
+-            "doc step requires a tool-capable backend",
++            f"{run.what} requires a tool-capable backend",
+         )
+ 
+     on_phase("worker")
+     scratch = materialize_brief(workspace, repo, task, order["body"], queue=queue)
+-    wf_artifacts = workflow.get("artifacts") or {}
+     artifact_files = {
+         name: str(path)
+         for name, path in materialize_artifacts(
+-            workspace, repo, task, wf_artifacts, queue=queue
++            workspace, repo, task, run.files, queue=queue
+         ).items()
+     }
+-    # The output file is a run-scratch sibling of the worktree (outside it).
++    # The output is a run-scratch sibling of the worktree (outside it).
+     from nightshift.git.worktrees import queue_slug
+ 
+     output_path = (
+         workspace / ".worktrees" / repo
+-        / f"task-local-{queue_slug(queue)}-{task}.output.md"
++        / f"task-local-{queue_slug(queue)}-{task}.{run.output}"
+     )
+     output_path.parent.mkdir(parents=True, exist_ok=True)
+-    if output_path.exists():
+-        output_path.unlink()
++    if output_path.is_dir():
++        shutil.rmtree(output_path)
++    output_path.unlink(missing_ok=True)
++    if "." not in run.output:
++        output_path.mkdir()
+ 
+     # Cut the worktree exactly as the code path does, but tear it down
+     # unconditionally (no preserve flag on this path).
+@@ -260,6 +335,7 @@ def _execute_doc_step(
+         teardown_worktree(workspace, repo, task, queue=queue)
+         return fail(FailureKind.DOCUMENT_UNAVAILABLE, str(exc))
+ 
++    commit = GitRunner(Path(wt_dir)).out("rev-parse", "HEAD") or ""
+     captured: list[str] = []
+ 
+     def capture_log(line: str) -> None:
+@@ -267,14 +343,9 @@ def _execute_doc_step(
+         on_log(line)
+ 
+     try:
+-        prompt = build_doc_prompt(
+-            task,
+-            prompt_asset=workflow["prompt"],
+-            task_file=str(scratch),
+-            artifact_files=artifact_files,
+-            output_file=str(output_path),
+-            prompt_text=workflow.get("prompt_text"),
+-            doc_files=doc_files or None,
++        prompt = run.prompt(
++            task_file=str(scratch), files=artifact_files,
++            output=str(output_path), doc_files=doc_files or None,
+         )
+         env = worker_env(wt_dir)
+         max_turns = config_blob.get("max_turns")
+@@ -288,7 +359,7 @@ def _execute_doc_step(
+             config=config_blob,
+             timeout=cfg.model_timeout_seconds or None,
+         )
+-        on_log(f"  running doc step [{provider}] ({bare_model})...\n")
++        on_log(f"  running {run.what} [{provider}] ({bare_model})...\n")
+         result = backend.run(spec, capture_log, lambda: None)
+         if on_session and result.session_id:
+             on_session(result.session_id)
+@@ -334,10 +405,10 @@ def _execute_doc_step(
+             )
+ 
+         if result.returncode != 0:
+-            reason = result.error or f"doc step [{provider}] exited {result.returncode}"
++            reason = result.error or f"{run.what} [{provider}] exited {result.returncode}"
+             return Outcome(
+                 status=RunStatus.ERROR,
+-                result_line=reason.splitlines()[0][:120] if reason else "doc step failed",
++                result_line=reason.splitlines()[0][:120] if reason else f"{run.what} failed",
+                 landable=False,
+                 model=model,
+                 backend=provider,
+@@ -347,27 +418,17 @@ def _execute_doc_step(
+                 **tele,
+             )
+ 
+-        document = output_path.read_text(errors="replace") if output_path.is_file() else ""
+-        if not document.strip():
+-            return fail(
+-                FailureKind.WORKER_ERROR, "doc step produced no document",
+-                line="doc step produced no document",
+-            )
+-
+-        step_id = workflow.get("step", "")
+-        output_name = workflow.get("output", "")
+-        result_line = f"doc step '{step_id}' produced '{output_name}'"
+-        if step_signal:
+-            result_line += f" (signal: {step_signal})"
++        try:
++            fields = run.read(output_path, commit, step_signal)
++        except ValueError as exc:
++            return fail(FailureKind.WORKER_ERROR, str(exc))
+         return Outcome(
+             status=RunStatus.COMPLETED,
+-            result_line=result_line,
+             landable=False,
+             model=model,
+             backend=provider,
+-            document=document,
+-            signal=step_signal,
+             worktree=wt_path,
++            **fields,
+             **tele,
+         )
+     finally:
+@@ -472,9 +533,10 @@ def execute_work_order(
+         )
+ 
+     workflow = config_blob.get("workflow") or {}
+-    if workflow.get("kind") == "doc":
+-        return _execute_doc_step(
+-            cfg, order, workflow,
++    sweep = config_blob.get("janitor")
++    if sweep or workflow.get("kind") == "doc":
++        return _execute_read_only(
++            cfg, order, _janitor_run(sweep) if sweep else _doc_step(task, workflow),
+             repo=repo, task=task, queue=queue,
+             model=model, provider=provider, backend=backend, bare_model=bare_model,
+             wt_path=wt_path, config_blob=config_blob,
+diff --git a/src/nightshift/worker/loop.py b/src/nightshift/worker/loop.py
+index cb56015..d694781 100644
+--- a/src/nightshift/worker/loop.py
++++ b/src/nightshift/worker/loop.py
+@@ -44,6 +44,8 @@ _LOCAL_HISTORY_EXCLUDE = frozenset({
+     # Workflow doc-step fields: the document can be large and neither is shown
+     # in the local Now/History UI — keep them off the on-disk record.
+     "document", "signal",
++    # A Janitor run's report, for the same reason.
++    "janitor",
+ })
+ 
+ 
+@@ -72,7 +74,7 @@ class WorkerLoop:
+         self.last_error_at: float | None = None
+ 
+     def checkin(self) -> None:
+-        checkin_meta: dict[str, Any] = {"pid": _safe_pid()}
++        checkin_meta: dict[str, Any] = {"pid": _safe_pid(), "janitor": True}
+         if self.cfg.worker_url:
+             checkin_meta["worker_url"] = self.cfg.worker_url
+         resp = self.client.checkin(
+diff --git a/tests/_janitor.py b/tests/_janitor.py
+new file mode 100644
+index 0000000..70d0ef2
+--- /dev/null
++++ b/tests/_janitor.py
+@@ -0,0 +1,102 @@
++"""Shared helpers for the Janitor tests that run through the manager."""
++
++from __future__ import annotations
++
++import json
++from collections.abc import Callable
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++
++from starlette.testclient import TestClient
++
++from _schedules import tick
++from nightshift import janitor
++from nightshift.backends import WorkerResult
++from nightshift.git.store import commit_tasks
++from nightshift.worker.client import ManagerClient
++from nightshift.worker.config import WorkerConfig
++from nightshift.worker.local_store import LocalStore
++from nightshift.worker.loop import WorkerLoop
++
++
++AREA, IDEA = {"kind": "area", "name": "src/billing"}, {"kind": "concept", "name": "price"}
++
++
++def brief(title: str = "Two price lookups", extra: str = "") -> str:
++    return f"---\ntitle: {title}\nlocations: src/a.py:1\n{extra}---\n\nThey differ.\n"
++
++
++def swept(row: dict[str, str]) -> dict[str, Any]:
++    return {**row, "reviewed": "all", "note": f"looked at {row['name']}"}
++
++
++class Agent:
++    """A backend that writes the report it is told to. Without one it answers a
++    survey with two rows, and reviews a row without finding anything."""
++
++    name = "claude-code"
++    agentic = True
++    tool_capable = True
++
++    def __init__(self) -> None:
++        self.prompts: list[str] = []
++        self.models: list[str] = []
++        self.findings: list[str] = []
++        self.report: dict[str, Any] | None = None
++        self.before: Callable[[Path], None] = lambda _cwd: None
++
++    def available(self, config: Any = None) -> bool:
++        return True
++
++    def run(self, spec: Any, emit_log: Any, should_abort: Any, on_worker_start: Any = None) -> WorkerResult:
++        self.prompts.append(spec.prompt)
++        self.models.append(spec.model)
++        self.before(Path(spec.cwd))
++        (out,) = (
++            Path(line.split(": ", 1)[1]) for line in spec.prompt.splitlines()
++            if line.startswith("The OUTPUT_DIR variable is: ")
++        )
++        rows = [r for r in (AREA, IDEA) if f"- {r['kind']} `{r['name']}`" in spec.prompt]
++        report = self.report
++        if report is None:
++            report = {"rows": [swept(r) for r in rows]} if rows else {"add": [AREA, IDEA]}
++        (out / "report.json").write_text(json.dumps(report))
++        (out / "findings").mkdir()
++        for i, text in enumerate(self.findings if rows else []):
++            (out / "findings" / f"{i}.md").write_text(text)
++        return WorkerResult(returncode=0, turns=1)
++
++
++class RecordingClient(ManagerClient):
++    """The real client, talking to a manager in this process."""
++
++    def __init__(self, tc: TestClient) -> None:
++        super().__init__("http://test")
++        self._http = tc
++        self.submitted: list[tuple[str, dict[str, Any]]] = []
++
++    def submit(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
++        self.submitted.append((run_id, payload))
++        return super().submit(run_id, payload)
++
++
++def worker(tc: TestClient, workspace: Path, name: str = "w1") -> tuple[WorkerLoop, RecordingClient]:
++    client = RecordingClient(tc)
++    cfg = WorkerConfig(
++        workspace=workspace, worker_id=name, manager_url="http://test",
++        models=["claude-code/sonnet"],
++    )
++    loop = WorkerLoop(cfg, client, LocalStore(workspace))
++    loop.checkin()
++    tick(tc)  # the manager lets go of runs that waited for such a worker
++    return loop, client
++
++
++def turn_on(workspace: Path, rel: str = "main", **changes: Any) -> str | None:
++    root = workspace / "nightshift-tasks"
++    task = janitor.save_settings(
++        root, rel, changes, on=True, repo="longitude", now=datetime.now(UTC)
++    )
++    commit_tasks(root, "janitor on")
++    return task
+diff --git a/tests/test_janitor_runs.py b/tests/test_janitor_runs.py
+new file mode 100644
+index 0000000..fb9da9b
+--- /dev/null
++++ b/tests/test_janitor_runs.py
+@@ -0,0 +1,249 @@
++"""Janitor runs from the schedule to the findings, through a real manager and
++worker with a stub agent."""
++
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++
++import pytest
++from starlette.testclient import TestClient
++
++from _janitor import AREA, IDEA, Agent, brief, turn_on, worker
++from _schedules import Clock, client_for, finish, queue, tasks_log, tick
++from _workspace import build_workspace, git
++from nightshift import backends, janitor, schedules
++from nightshift.manager.store_sqlite import SqliteStore
++
++
++@pytest.fixture
++def workspace(tmp_path: Path) -> Path:
++    return build_workspace(tmp_path, tasks={})
++
++
++@pytest.fixture
++def agent(monkeypatch: pytest.MonkeyPatch) -> Agent:
++    fake = Agent()
++    monkeypatch.setattr(backends, "require_backend", lambda _provider: fake)
++    return fake
++
++
++def tasks_root(workspace: Path) -> Path:
++    return workspace / "nightshift-tasks"
++
++
++def run_again(workspace: Path, minutes: int) -> str:
++    """Queue another run. A run is named after its minute, so each needs its own."""
++    now = datetime.now(UTC) + timedelta(minutes=minutes)
++    return janitor.run_now(tasks_root(workspace), "main", now)
++
++
++def last(client: TestClient) -> dict[str, Any]:
++    (run, *_) = client.get("/api/runs").json()
++    return run
++
++
++def test_survey_then_sweeps_by_two_workers(workspace: Path, agent: Agent) -> None:
++    before = git(workspace / "longitude", "for-each-ref")
++    turn_on(workspace)
++    with client_for(workspace, Clock()) as client:
++        first, _ = worker(client, workspace)
++        second, _ = worker(client, workspace, "w2")
++        assert first.run_once()
++        assert last(client)["result_line"] == "survey: 2 rows"
++        rows = janitor.inventory(tasks_root(workspace))["rows"]
++        assert [r["name"] for r in rows] == [AREA["name"], IDEA["name"]]
++
++        agent.findings = [brief()]
++        # An agent that commits anyway changes nothing either.
++        agent.before = lambda cwd: git(cwd, "commit", "--allow-empty", "-m", "stray")
++        run_again(workspace, 1)
++        assert first.run_once()
++        agent.findings = []
++        run_again(workspace, 2)
++        assert second.run_once()
++
++        assert AREA["name"] in agent.prompts[1] and IDEA["name"] in agent.prompts[2]
++        assert last(client)["result_line"] == "reviewed price: 0 findings"
++        rows = janitor.inventory(tasks_root(workspace))["rows"]
++        head = git(workspace / "longitude", "rev-parse", "main")
++        assert [r["last_commit"] for r in rows] == [head, head]
++        # The finding waits, and nothing offers it to a worker.
++        (finding,) = janitor.findings(tasks_root(workspace))
++        assert finding["title"] == "Two price lookups" and not finding["new"]
++        assert queue(client) == []
++        assert not first.run_once()
++    assert git(workspace / "longitude", "for-each-ref") == before
++    assert tasks_log(workspace) == ""
++
++
++def test_the_prompt_says_what_to_review_and_what_is_filed(
++    workspace: Path, agent: Agent
++) -> None:
++    root = tasks_root(workspace)
++    (root / "main" / "old.md").write_text("---\ntitle: Known duplicate\n---\nx")
++    turn_on(workspace, instructions="Mind the invoices.", max_findings=2)
++    janitor.edit_inventory(root, "main", rows=[AREA], removed=[])
++    filed: list[str] = []
++    agent.before = lambda _cwd: filed.append(Path(next(
++        line.split(": ", 1)[1] for line in agent.prompts[-1].splitlines()
++        if line.startswith("The FILED file is: ")
++    )).read_text())
++    with client_for(workspace, Clock()) as client:
++        assert worker(client, workspace)[0].run_once()
++    assert "Mind the invoices." in agent.prompts[0]
++    assert "at most 2 finding(s)" in agent.prompts[0]
++    assert "You fix nothing" in agent.prompts[0]
++    assert "[queued] Known duplicate" in filed[0]
++
++
++def test_a_refused_report_fails_the_run_and_pauses(
++    workspace: Path, agent: Agent
++) -> None:
++    task, clock = turn_on(workspace), Clock()
++    agent.report = {"add": []}
++    with client_for(workspace, clock) as client:
++        loop, _ = worker(client, workspace)
++        for _ in range(6):
++            clock.forward(hours=1)
++            if not loop.run_once():
++                break
++        assert last(client)["result_line"] == "the survey returned no rows"
++        tick(client)
++        assert queue(client) == [task]
++        item = schedules.read_schedule(tasks_root(workspace), "main", janitor.JANITOR_ID)
++        assert not item.active and item.paused_reason != schedules.BY_OPERATOR
++
++
++def test_the_manager_checks_the_report_itself(workspace: Path, agent: Agent) -> None:
++    turn_on(workspace)
++    with client_for(workspace, Clock()) as client:
++        loop, sent = worker(client, workspace)
++        real = sent.submit
++        sent.submit = lambda run, payload: real(run, {**payload, "janitor": None})
++        loop.run_once()
++        assert last(client)["result_line"] == "the run returned no janitor report"
++    assert janitor.inventory(tasks_root(workspace))["rows"] == []
++
++
++def test_a_crash_after_recording_neither_loses_nor_repeats(
++    workspace: Path, agent: Agent, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """The manager dies between the commit and the end of the attempt. The same
++    report then arrives at the restarted manager, after the operator has already
++    promoted what was recorded."""
++    root, store = tasks_root(workspace), SqliteStore()
++    turn_on(workspace)
++    janitor.edit_inventory(root, "main", rows=[AREA], removed=[])
++    agent.findings = [brief()]
++
++    async def die(*_: object, **__: object) -> None:
++        raise RuntimeError("killed")
++
++    with client_for(workspace, Clock(), store) as client:
++        loop, sent = worker(client, workspace)
++        with monkeypatch.context() as patched:
++            patched.setattr(SqliteStore, "apply_transition", die)
++            loop.run_once()
++    ((run_id, payload),) = sent.submitted
++    assert len(janitor.findings(root)) == 1
++    janitor.promote_all(root, "main")
++    # What the run was asked is read from its attempt, not from today's files.
++    janitor.edit_inventory(root, "main", rows=[IDEA], removed=[AREA])
++
++    with client_for(workspace, Clock(), store) as client:
++        r = client.post(f"/api/worker/runs/{run_id}/submit", json=payload)
++        assert r.status_code == 200, r.text
++        assert last(client)["status"] == "completed"
++        assert queue(client) == ["two-price-lookups"]
++    assert janitor.findings(root) == []
++    assert [r["name"] for r in janitor.inventory(root)["rows"]] == [IDEA["name"]]
++
++
++def test_a_worker_without_support_gets_no_janitor_run(workspace: Path) -> None:
++    task = turn_on(workspace)
++    who = {"worker_id": "old", "backend": "claude-code"}
++    with client_for(workspace, Clock()) as client:
++        client.post("/api/worker/checkin", json=who)
++        assert client.post("/api/worker/poll", json=who).json()["work"] is None
++        tick(client)
++        state = client.portal.call(client.app.state.store.get_task_state, None, task)
++        assert state["blocked_reason"] == "no live worker provides feature 'janitor'"
++        # Other tasks are unaffected.
++        (tasks_root(workspace) / "main" / "plain.md").write_text("x")
++        assert finish(client) == "plain"
++        # A worker that has it releases the run.
++        worker(client, workspace)
++        tick(client)
++        state = client.portal.call(client.app.state.store.get_task_state, None, task)
++        assert not state or state["state"] != "blocked"
++
++
++def test_the_janitor_model_applies_to_a_waiting_run(tmp_path: Path, agent: Agent) -> None:
++    workspace = build_workspace(tmp_path, tasks={}, config={"default_model": "claude-code/haiku"})
++    turn_on(workspace)
++    settings = workspace / ".nightshift" / "manager.json"
++    settings.write_text(json.dumps(
++        {**json.loads(settings.read_text()), "janitor_model": "claude-code/sonnet"}
++    ))
++    with client_for(workspace, Clock()) as client:
++        assert worker(client, workspace)[0].run_once()
++    assert agent.models == ["sonnet"]
++
++
++def test_a_damaged_inventory_holds_the_run(workspace: Path, agent: Agent) -> None:
++    task = turn_on(workspace)
++    path = tasks_root(workspace) / "main" / "janitor" / "inventory.json"
++    path.write_text("{oops")
++    with client_for(workspace, Clock()) as client:
++        assert not worker(client, workspace)[0].run_once()
++        state = client.portal.call(client.app.state.store.get_task_state, None, task)
++        assert "inventory.json is not valid JSON" in state["blocked_reason"]
++    assert path.read_text() == "{oops"
++
++
++def test_auto_promote_is_one_commit(workspace: Path, agent: Agent) -> None:
++    root = tasks_root(workspace)
++    turn_on(workspace, auto_promote=True)
++    janitor.edit_inventory(root, "main", rows=[AREA], removed=[])
++    git(root, "commit", "-am", "rows")
++    agent.findings = [brief("Plain"), brief("Which one", "needs_decision: true\n")]
++    with client_for(workspace, Clock()) as client:
++        loop, _ = worker(client, workspace)
++        assert loop.run_once()
++        assert git(root, "log", "--format=%s").count("janitor report") == 1
++        rows = {t["task"]: t for t in client.get("/api/queue?queue=").json()}
++        assert set(rows) == {"plain", "which-one"}
++        assert not rows["plain"]["disabled"] and rows["which-one"]["disabled"]
++        assert rows["which-one"]["needs_decision"] is True
++    assert janitor.findings(root) == [] and tasks_log(workspace) == ""
++
++
++def test_a_due_janitor_waits_at_the_limit(workspace: Path, agent: Agent) -> None:
++    root, clock = tasks_root(workspace), Clock()
++    turn_on(workspace, max_open=1)
++    janitor.edit_inventory(root, "main", rows=[AREA], removed=[])
++    agent.findings = [brief()]
++    with client_for(workspace, clock) as client:
++        loop, _ = worker(client, workspace)
++        assert loop.run_once()
++        clock.forward(days=2)
++        tick(client)
++        assert queue(client) == []
++        janitor.remove(root, "main", ["two-price-lookups"], now=clock.now)
++        tick(client)
++        (run,) = queue(client)
++        assert run.startswith("_janitor-")
++
++
++def test_it_works_in_another_playlist(tmp_path: Path, agent: Agent) -> None:
++    workspace = build_workspace(tmp_path, tasks={}, queues={
++        "side": {"tasks": {}, "config": {"repo": "longitude", "order": []}},
++    })
++    turn_on(workspace, "side")
++    with client_for(workspace, Clock()) as client:
++        assert worker(client, workspace)[0].run_once()
++    assert len(janitor.inventory(tasks_root(workspace), "side")["rows"]) == 2
++    assert not list((tasks_root(workspace) / "side").glob("_janitor*.md"))
+diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
+index 395efc7..7be9c3f 100644
+--- a/tests/test_lifecycle.py
++++ b/tests/test_lifecycle.py
+@@ -75,6 +75,8 @@ PREVIOUS_SUBMIT_PAYLOAD_KEYS = frozenset({
+     # Additive workflow fields (spec §5); a manager receiving a payload without
+     # them defaults both to None (wire-compat).
+     "document", "signal",
++    # A Janitor run's report; None on every other run.
++    "janitor",
+     # Additive telemetry: the per-phase wall-clock split the worker loop
+     # measures (None on payloads from older workers — wire-compat).
+     "timings",

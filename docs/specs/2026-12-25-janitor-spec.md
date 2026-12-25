@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 date: 2026-12-25
 ---
 
@@ -70,7 +70,7 @@ The manager owns the clock and all the state; a worker only reads code and repor
 3. The worker checks out the repo, reviews those rows, and returns a report.
    Its checkout is then discarded.
 4. The manager checks the report, then writes the findings and the updated inventory in one commit.
-5. Findings wait in FINDINGS until the operator promotes them, or are promoted at once if the playlist says so.
+5. Findings wait in FINDINGS until the operator promotes or removes them, or are promoted at once if the playlist says so.
 
 **Any worker can do any run.**
 Nothing a run needs is left on a worker between runs, so consecutive runs can go to different machines.
@@ -104,7 +104,7 @@ Everything is in the playlist's folder in the tasks repo, `nightshift-tasks/<que
 
 **This is one reading of requirement 15.**
 "In the target repo/queue" allows either the target repo or the queue's own folder.
-§13 gives the reasons for the queue's folder, and question 1 asks for confirmation.
+The operator confirmed the queue's folder; §13 gives the reasons.
 
 ## 5. The schedule and settings
 
@@ -138,8 +138,8 @@ A run already in the queue finishes normally.
 Turning it on again asks whether to start a new inventory or keep the current one.
 
 **The limit on open work** stops a backlog from growing unread.
-It counts findings waiting in FINDINGS plus promoted janitor tasks not yet finished.
-At the limit no run is created, and the Janitor shows "Waiting: 20 open findings".
+It counts findings waiting in FINDINGS plus promoted janitor tasks not yet finished, including disabled ones that need a decision.
+At the limit no run is created, and the Janitor shows, for example, "Waiting: 20 open (4 in FINDINGS, 16 in Up Next)".
 The position does not move, so one run follows as soon as the count drops.
 
 **Two playlists on one repo** may both have a Janitor.
@@ -263,9 +263,9 @@ An operator copy in `.nightshift/prompts/` replaces them, as for workflow prompt
 ## 9. Findings
 
 **Which findings are shown.**
-FINDINGS holds every finding not yet promoted or removed, and marks those from the latest run "New".
-Showing only the latest run would discard unread findings whose row is already recorded as swept, and they would not come back for a full pass.
-Question 2 asks for confirmation.
+FINDINGS holds every finding not yet promoted or removed, from every run, and marks those from the latest run "New".
+Only the operator empties it: opening or reading a finding does not remove it, and neither does a later run.
+With auto-promote on it is empty, because nothing is left unpromoted.
 
 **Promoting** moves the finding to the playlist as an ordinary task and records the run that found it.
 
@@ -274,16 +274,18 @@ Question 2 asks for confirmation.
 - In a playlist sorted by priority, both place them by priority.
 
 **Findings that need a decision** are badged "Needs decision".
-They are never auto-promoted.
-If the operator promotes one, it arrives disabled, and enabling it is the operator's confirmation that the question is answered in the brief.
+However one is promoted, by the operator or by auto-promote, it arrives in Up Next disabled and keeps the badge.
+Enabling it is the operator's confirmation that the question is answered in the brief.
 
 **Removing** deletes the finding and remembers its title and locations, so later runs do not report it again.
 *Clear all* does the same for every finding, after a confirmation that states the count.
 *Forget removed findings* on the info page empties that memory.
 The deleted text stays in the tasks repo's history.
 
-**Auto-promote** applies when a run reports.
-Turning it on does not promote findings already waiting; *Promote all* does that.
+**Auto-promote** promotes everything a run reports, in the same commit that records it.
+Turning it on also promotes the findings already waiting, in the same commit as the setting, so that nothing is left unpromoted.
+The switch states how many that is before it is turned on.
+Turning it off affects only later runs.
 
 ## 10. In the UI
 
@@ -293,7 +295,7 @@ The page has two collapsible sections, UP NEXT and FINDINGS.
 - Each header has a chevron, its name and its count, and stays visible when collapsed.
 - The collapsed state is remembered per browser.
 - FINDINGS appears when the Janitor is on or findings exist.
-- When it is empty, it says when the last run was, what it reviewed, and when the next one is.
+- When it is empty, it says when the last run was, what it reviewed, and when the next one is. With auto-promote on, it also says that findings go straight to UP NEXT.
 
 **The FINDINGS section.**
 
@@ -310,6 +312,7 @@ Each run in History links to its findings that still exist and shows the rows it
 
 **Playlist info page.**
 A *Janitor* section holds the switch, all the settings in §5, the last and next run, *Run now*, the pace estimate and *Forget removed findings*.
+Beside *Auto-promote* it says "Also promotes the 4 findings waiting now" when there are any.
 If the Janitor paused after a failure, it says so, with a link to the failed run and *Resume*.
 Below it, *Inventory* lists the rows with their last sweep and note, and lets the operator add, edit or remove a row.
 
@@ -345,9 +348,9 @@ Changes are announced on the existing live-update stream.
 
 | Component | Responsibility |
 |---|---|
-| `janitor.py` | Files, row choice, report checking and recording, promotion; no HTTP |
+| `janitor.py` | Files, row choice, report checking and recording, promotion, the limit on open work; no HTTP |
 | `manager/api_janitor.py` | The endpoints above |
-| `schedules.py` | The reserved id, and the limit on open work |
+| `schedules.py` | The reserved id |
 | `manager/work_orders.py` | The janitor part of the work order |
 | `worker/execute.py` | The janitor run, sharing the read-only path of workflow document steps |
 | `lifecycle.py`, `transitions.py` | The report in the outcome, and the transition that records it |
@@ -375,7 +378,9 @@ Sniffer tasks already in the playlist stay as they are.
 | Filing through the repo's `.tasks/` inbox | Not used | It imports straight into Up Next, which bypasses the embargo |
 | Embargo | A separate folder | A `disabled` or `embargoed` flag in Up Next: one missed check would run the task, and it would mix with tasks the operator disabled |
 | Who picks the row and dates it | The manager | The agent, as in the sniffer: it can skip, repeat or misdate a row |
-| Earlier findings when a new run reports | Kept, with the latest marked | Replaced: loses unread findings for a full pass |
+| Earlier findings when a new run reports | Kept until the operator promotes or removes them, with the latest marked (operator) | Replaced: loses unread findings for a full pass |
+| Findings that need a decision, with auto-promote on | Promoted, disabled (operator: nothing stays unpromoted) | Held in FINDINGS: the operator would have two places to check. Promoted enabled: a worker would start before the question is answered |
+| Findings waiting when auto-promote is turned on | Promoted at once | Left waiting: FINDINGS would hold unpromoted findings while auto-promote is on |
 | Removed findings | Remembered | Forgotten: the next sweep of that row reports them again |
 | Form | A schedule with its own page section | An `evergreen` workflow ending in a `split` step, the "recurring dispatcher" of the workflows spec: no embargo, no inventory, and its split step has the one-machine limit in §3. A shipped schedule template: could not hold findings back or manage an inventory |
 | Settings | In the schedule's file | In the playlist's `config.json`: splits one feature's state over two files |
@@ -411,7 +416,7 @@ The first two are committed to the tasks repo, and the third is shared with work
 11. Findings can be reordered, and the order survives a reload.
 12. *Promote all* empties FINDINGS into UP NEXT, and *Clear all* empties it after a confirmation.
 13. A removed finding is not reported again when its row is next reviewed.
-14. With auto-promote on, new findings go straight to UP NEXT, except those that need a decision.
+14. With auto-promote on, every new finding goes straight to UP NEXT, and those that need a decision arrive disabled. Turning it on also promotes the findings already waiting, so FINDINGS is empty.
 15. Changing the schedule, areas per run, findings per run or priority on the info page affects the next run.
 16. Changing *Janitor model* in Settings → Models changes the model of the next dispatched run, including one already waiting.
 17. A failed run pauses the Janitor, and the info page links to it and offers *Resume*.
@@ -420,14 +425,15 @@ The first two are committed to the tasks repo, and the third is shared with work
 20. With only workers that lack janitor support connected, the run waits and says why.
 21. Renaming a playlist keeps its Janitor, inventory and findings.
 22. All of this works in the main queue.
+23. Findings from earlier runs stay in FINDINGS, in order, after they have been opened and after later runs, until they are promoted or removed.
 
-## 16. Open questions for the operator
+## 16. Decisions confirmed by the operator
 
-1. **Should the inventory live in the playlist's folder in the tasks repo, or in the target repo?**
-   Recommended: the tasks repo. It is under revision control and reaches every worker, without a commit to `main` on every run. The cost is that someone browsing only the target repo does not see it.
-2. **Should FINDINGS keep unread findings from earlier runs?**
-   Recommended: yes, with the latest run marked "New". Requirement 3 says "from the latest janitor run", which could also mean that each run replaces the last.
-3. **Should removing a finding stop it from being reported again?**
-   Recommended: yes, with *Forget removed findings* to undo it. This applies to *Clear all* as well.
-4. **Can `tools/janitors/` be deleted?**
-   It holds older, unrelated agents of the same name that open pull requests. A search found nothing in this repo that runs them; `ARCHITECTURE.md` mentions them once. Recommended: delete it with this feature, so "Janitor" means one thing.
+There are no open questions.
+On 2026-12-25 the operator accepted all four recommendations, with one correction:
+
+1. The inventory lives in the playlist's folder in the tasks repo.
+2. Findings stay until the operator acts on them: "reading it and not doing anything with it should not remove it at the next run".
+   The correction is that with auto-promote on "there will be nothing that hasn't been promoted" (§9).
+3. A removed finding is not reported again; *Forget removed findings* undoes that. *Clear all* works the same way.
+4. `tools/janitors/` is deleted with this feature, so that "Janitor" means one thing.

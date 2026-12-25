@@ -1,0 +1,942 @@
+diff --git a/src/nightshift/janitor.py b/src/nightshift/janitor.py
+index 7a23ebe..034a18b 100644
+--- a/src/nightshift/janitor.py
++++ b/src/nightshift/janitor.py
+@@ -144,7 +144,7 @@ def read_settings(tasks_root: Path, tasks_rel: str = "main") -> Settings:
+     )
+ 
+ 
+-def _host_timezone() -> str:
++def host_timezone() -> str:
+     """The manager host's IANA zone, or UTC when it cannot be told."""
+     target = Path("/etc/localtime").resolve().as_posix()
+     name = target.partition("zoneinfo/")[2]
+@@ -196,7 +196,7 @@ def save_settings(
+         if path.is_file() else None
+     )
+     rule = schedule or (current.rule_text if current else DEFAULT_RULE)
+-    zone = timezone or (current.timezone if current else _host_timezone())
++    zone = timezone or (current.timezone if current else host_timezone())
+     schedules.parse_rule(rule)
+     schedules.parse_timezone(zone)
+     if current is None:
+@@ -282,6 +282,13 @@ def choose_rows(rows: list[dict[str, Any]], count: int) -> list[dict[str, str]]:
+             for r in oldest[:count]]
+ 
+ 
++def runs_per_day(rule: schedules.Rule) -> float:
++    """How often a schedule fires, for the estimate of a full pass."""
++    if rule.every is not None:
++        return 86400 / rule.every.total_seconds()
++    return 12 / 365 if rule.month_day else len(rule.days) / 7
++
++
+ def edit_inventory(
+     tasks_root: Path, tasks_rel: str, *,
+     rows: list[dict[str, Any]], removed: list[dict[str, Any]],
+diff --git a/src/nightshift/manager/api_janitor.py b/src/nightshift/manager/api_janitor.py
+new file mode 100644
+index 0000000..d9b54b5
+--- /dev/null
++++ b/src/nightshift/manager/api_janitor.py
+@@ -0,0 +1,324 @@
++"""The Janitor's endpoints: its settings and inventory, and the findings that
++wait for the operator. The files and rules are in :mod:`nightshift.janitor`."""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++from dataclasses import asdict
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++
++from fastapi import FastAPI, Request
++from fastapi.responses import JSONResponse
++from pydantic import BaseModel
++
++from nightshift import janitor, repos, schedules
++from nightshift import playlists as playlists_mod
++from nightshift.manager.api_schedules import ScheduleOps, rule_view
++
++
++class JanitorUpdate(BaseModel):
++    """Only the fields sent are changed."""
++
++    on: bool | None = None
++    schedule: str | None = None
++    timezone: str | None = None
++    areas_per_run: int | None = None
++    max_findings: int | None = None
++    max_open: int | None = None
++    auto_promote: bool | None = None
++    finding_priority: int | None = None
++    instructions: str | None = None
++    # Answers to what turning it on may ask.
++    new_inventory: bool | None = None
++    delete_failed_run: bool = False
++
++
++class JanitorResume(BaseModel):
++    delete_failed_run: bool = False
++
++
++class InventoryUpdate(BaseModel):
++    # Each {kind, name, note?, was?: {kind, name}}; ``was`` is the row edited.
++    rows: list[dict[str, Any]] = []
++    removed: list[dict[str, Any]] = []
++
++
++class FindingNames(BaseModel):
++    names: list[str]
++
++
++class FindingPromotion(FindingNames):
++    before: str | None = None
++
++
++class FindingUpdate(BaseModel):
++    title: str
++    body: str
++
++
++_NOT_SETTINGS = {"on", "schedule", "timezone", "new_inventory", "delete_failed_run"}
++
++
++def register_janitor_api(
++    app: FastAPI,
++    *,
++    workspace: Path,
++    tasks_root: Path,
++    _resolve_queue: Callable[[str | None], str | None],
++    _queue_exists: Callable[[str | None], bool],
++    _queue_repo: Callable[[str | None], str | None],
++    _schedules: ScheduleOps,
++) -> None:
++    @app.exception_handler(janitor.DamagedFile)
++    async def damaged_file(_request: Request, exc: janitor.DamagedFile) -> JSONResponse:
++        return JSONResponse({"error": str(exc)}, status_code=409)
++
++    def _error(message: str, status: int = 400, **more: Any) -> JSONResponse:
++        return JSONResponse({"error": message, **more}, status_code=status)
++
++    def _unavailable(queue: str | None) -> str | None:
++        """Why the Janitor cannot be on in this playlist, or None."""
++        repo = _queue_repo(queue)
++        if not repo:
++            return "This playlist has no repository. Choose one first."
++        if not repos.repo_available(workspace, repo):
++            return f"The repository {repo} is not available on the manager."
++        return None
++
++    async def _timing(queue: str | None) -> dict[str, Any] | None:
++        rel = playlists_mod.tasks_rel(queue)
++        try:
++            item = schedules.read_schedule(tasks_root, rel, janitor.JANITOR_ID)
++        except FileNotFoundError:
++            return None
++        return await _schedules.view(queue, item, schedules.open_runs(tasks_root, rel))
++
++    def _is_on(timing: dict[str, Any] | None) -> bool:
++        """A pause after a failure leaves the switch on."""
++        return timing is not None and (
++            timing["active"] or timing["paused_reason"] != schedules.BY_OPERATOR
++        )
++
++    async def _state(queue: str | None) -> dict[str, Any]:
++        rel = playlists_mod.tasks_rel(queue)
++        timing = await _timing(queue)
++        settings = janitor.read_settings(tasks_root, rel)
++        inventory = janitor.inventory(tasks_root, rel)
++        rule_text = timing["schedule"] if timing else janitor.DEFAULT_RULE
++        pace = None
++        if not (timing and timing["error"]):
++            daily = janitor.runs_per_day(schedules.parse_rule(rule_text))
++            runs = -(-len(inventory["rows"]) // settings.areas_per_run)
++            pace = {"runs_per_day": daily, "days": runs / daily}
++        return {
++            "on": _is_on(timing),
++            "unavailable": _unavailable(queue),
++            "repo": _queue_repo(queue),
++            "timing": timing or {
++                "schedule": rule_text,
++                "timezone": janitor.host_timezone(),
++                "rule": rule_view(schedules.parse_rule(rule_text)),
++            },
++            "settings": asdict(settings),
++            "limits": {k: list(v[1:]) for k, v in janitor.LIMITS.items()},
++            "inventory": inventory,
++            "pace": pace,
++            "open": janitor.open_work(tasks_root, rel),
++            "removed": janitor.removed_count(tasks_root, rel),
++            "last_run": janitor.last_run(tasks_root, rel),
++        }
++
++    def _missing_queue() -> JSONResponse:
++        return _error("queue not found", 404)
++
++    @app.get("/api/janitor")
++    async def get_janitor(queue: str | None = None) -> JSONResponse:
++        target = _resolve_queue(queue)
++        if not _queue_exists(target):
++            return _missing_queue()
++        return JSONResponse(await _state(target))
++
++    @app.put("/api/janitor")
++    async def put_janitor(body: JanitorUpdate, queue: str | None = None) -> JSONResponse:
++        target = _resolve_queue(queue)
++        if not _queue_exists(target):
++            return _missing_queue()
++        rel = playlists_mod.tasks_rel(target)
++        repo = _queue_repo(target)
++        sent = body.model_dump(exclude_unset=True)
++        changes = {k: v for k, v in sent.items() if k not in _NOT_SETTINGS}
++        if body.on:
++            if reason := _unavailable(target):
++                return _error(reason)
++            held = janitor.inventory(tasks_root, rel)
++            other = held["repo"] not in (None, repo) and held["rows"]
++            if other and body.new_inventory is None:
++                return _error(
++                    f"the inventory describes {held['repo']}, not {repo}", 409,
++                    inventory_repo=held["repo"],
++                )
++
++        def job(tasks_rel: str) -> None:
++            janitor.save_settings(
++                tasks_root, tasks_rel, changes, on=body.on, repo=repo,
++                schedule=body.schedule, timezone=body.timezone,
++                new_inventory=bool(body.new_inventory), now=datetime.now(UTC),
++            )
++
++        message = "nightshift: janitor settings"
++        try:
++            if body.on:
++                refused = await _schedules.reopen(
++                    target, janitor.JANITOR_ID, body.delete_failed_run, message, job
++                )
++                if refused is not None:
++                    return refused
++            else:
++                await _schedules.write(target, message, job)
++        except ValueError as exc:
++            return _error(str(exc))
++        return JSONResponse(await _state(target))
++
++    @app.post("/api/janitor/run")
++    async def run_janitor(queue: str | None = None) -> JSONResponse:
++        target = _resolve_queue(queue)
++        if reason := _unavailable(target):
++            return _error(reason)
++        try:
++            task = await _schedules.write(
++                target, "nightshift: run the janitor now",
++                lambda rel: janitor.run_now(tasks_root, rel, datetime.now(UTC)),
++            )
++        except FileNotFoundError:
++            return _error("the Janitor is not set up here", 404)
++        except ValueError as exc:
++            return _error(str(exc), 409)
++        return JSONResponse({"task": task})
++
++    @app.post("/api/janitor/resume")
++    async def resume_janitor(
++        body: JanitorResume | None = None, queue: str | None = None
++    ) -> JSONResponse:
++        target = _resolve_queue(queue)
++        try:
++            refused = await _schedules.reopen(
++                target, janitor.JANITOR_ID, bool(body and body.delete_failed_run),
++                "nightshift: resume the janitor",
++                lambda rel: schedules.resume(tasks_root, rel, janitor.JANITOR_ID),
++            )
++        except FileNotFoundError:
++            return _error("the Janitor is not set up here", 404)
++        return refused or JSONResponse(await _state(target))
++
++    @app.put("/api/janitor/inventory")
++    async def put_inventory(
++        body: InventoryUpdate, queue: str | None = None
++    ) -> JSONResponse:
++        target = _resolve_queue(queue)
++        if not _queue_exists(target):
++            return _missing_queue()
++        try:
++            await _schedules.write(
++                target, "nightshift: edit the janitor inventory",
++                lambda rel: janitor.edit_inventory(
++                    tasks_root, rel, rows=body.rows, removed=body.removed
++                ),
++            )
++        except ValueError as exc:
++            return _error(str(exc))
++        return JSONResponse(await _state(target))
++
++    @app.delete("/api/janitor/removed")
++    async def forget_removed(queue: str | None = None) -> JSONResponse:
++        target = _resolve_queue(queue)
++        if not _queue_exists(target):
++            return _missing_queue()
++        await _schedules.write(
++            target, "nightshift: forget removed findings",
++            lambda rel: janitor.forget_removed(tasks_root, rel),
++        )
++        return JSONResponse(await _state(target))
++
++    @app.get("/api/findings")
++    async def get_findings(queue: str | None = None) -> JSONResponse:
++        """The findings, and what the section says when there are none."""
++        target = _resolve_queue(queue)
++        if not _queue_exists(target):
++            return _missing_queue()
++        rel = playlists_mod.tasks_rel(target)
++        timing = await _timing(target)
++        return JSONResponse({
++            "findings": janitor.findings(tasks_root, rel),
++            "on": _is_on(timing),
++            "timing": timing,
++            "auto_promote": janitor.read_settings(tasks_root, rel).auto_promote,
++            "last_run": janitor.last_run(tasks_root, rel),
++        })
++
++    @app.put("/api/findings/order")
++    async def order_findings(
++        body: FindingNames, queue: str | None = None
++    ) -> JSONResponse:
++        target = _resolve_queue(queue)
++        if not _queue_exists(target):
++            return _missing_queue()
++        await _schedules.write(
++            target, "nightshift: reorder findings",
++            lambda rel: janitor.reorder_findings(tasks_root, rel, body.names),
++        )
++        return JSONResponse({"ok": True})
++
++    @app.post("/api/findings/promote")
++    async def promote_findings(
++        body: FindingPromotion, queue: str | None = None
++    ) -> JSONResponse:
++        try:
++            tasks = await _schedules.write(
++                _resolve_queue(queue),
++                f"nightshift: promote {len(body.names)} finding(s)",
++                lambda rel: janitor.promote(
++                    tasks_root, rel, body.names, before=body.before
++                ),
++            )
++        except ValueError as exc:
++            return _error(str(exc), 409)
++        return JSONResponse({"tasks": tasks})
++
++    @app.post("/api/findings/remove")
++    async def remove_findings(
++        body: FindingNames, queue: str | None = None
++    ) -> JSONResponse:
++        removed = await _schedules.write(
++            _resolve_queue(queue), f"nightshift: remove {len(body.names)} finding(s)",
++            lambda rel: janitor.remove(
++                tasks_root, rel, body.names, now=datetime.now(UTC)
++            ),
++        )
++        return JSONResponse({"removed": removed})
++
++    @app.get("/api/findings/{name}")
++    async def get_finding(name: str, queue: str | None = None) -> JSONResponse:
++        rel = playlists_mod.tasks_rel(_resolve_queue(queue))
++        try:
++            return JSONResponse(janitor.read_finding(tasks_root, rel, name))
++        except FileNotFoundError:
++            return _error("finding not found", 404)
++
++    @app.put("/api/findings/{name}")
++    async def put_finding(
++        name: str, body: FindingUpdate, queue: str | None = None
++    ) -> JSONResponse:
++        if not body.title.strip():
++            return _error("a finding needs a title")
++        try:
++            await _schedules.write(
++                _resolve_queue(queue), f"nightshift: edit finding {name}",
++                lambda rel: janitor.edit_finding(
++                    tasks_root, rel, name, title=body.title, body=body.body
++                ),
++            )
++        except FileNotFoundError:
++            return _error("finding not found", 404)
++        return JSONResponse({"name": name})
+diff --git a/src/nightshift/manager/api_operator.py b/src/nightshift/manager/api_operator.py
+index 6417ab2..b07a68f 100644
+--- a/src/nightshift/manager/api_operator.py
++++ b/src/nightshift/manager/api_operator.py
+@@ -24,8 +24,8 @@ from fastapi import FastAPI, HTTPException, Request
+ from fastapi.responses import JSONResponse, StreamingResponse
+ from pydantic import BaseModel
+ 
++from nightshift import janitor, repos, schedules
+ from nightshift import playlists as playlists_mod
+-from nightshift import repos, schedules
+ from nightshift.config.manager import ManagerConfig
+ from nightshift.config.validate import build_get_response, validate_delta, write_delta
+ from nightshift.enhance import EnhanceError, enhance_brief
+@@ -34,6 +34,7 @@ from nightshift.git.store import commit_tasks
+ from nightshift.lifecycle import AttemptRef, AttemptState, TaskHoldKind
+ from nightshift.manager import failure_policy
+ from nightshift.manager.api_documents import register_documents_api
++from nightshift.manager.api_janitor import register_janitor_api
+ from nightshift.manager.api_playlists import register_playlist_api
+ from nightshift.manager.api_repo_tasks import register_repo_tasks_api
+ from nightshift.manager.api_schedules import register_schedules_api, run_failed
+@@ -762,6 +763,7 @@ def register_operator_api(
+         target_rel = playlists_mod.tasks_rel(target)
+         fields = body.model_dump(exclude_unset=True)
+         try:
++            schedules.refuse_janitor(schedule_id)
+             changes = _task_changes(fields)
+             brief = schedules.schedule_brief(tasks_root, target_rel, schedule_id)
+             run = schedules.open_runs(tasks_root, target_rel).get(schedule_id)
+@@ -911,6 +913,19 @@ def register_operator_api(
+             return JSONResponse({"error": "queue not found"}, status_code=404)
+         return JSONResponse({"repo": _queue_repo(target)})
+ 
++    async def _save_repo(queue: str | None, repo: str | None) -> None:
++        """Bind the queue to ``repo``. A different one turns its Janitor off in
++        the same commit, because the inventory describes the old repo."""
++        rel = playlists_mod.tasks_rel(queue)
++
++        def change() -> None:
++            if repo != _queue_repo(queue):
++                janitor.turn_off(tasks_root, rel)
++            save_queue_config_value(tasks_root, "repo", repo, rel)
++
++        await _tasks_job(f"nightshift: set repo {queue_label(queue)}", change)
++        await _emit("queue_changed", queue=queue, payload={"repo": repo})
++
+     async def _set_queue_repo(target: str | None, req: QueueConfig) -> JSONResponse:
+         """Persist a queue's default target repo into its ``config.json`` and
+         commit the content store. A null/empty value clears the binding; a
+@@ -929,10 +944,7 @@ def register_operator_api(
+                 )},
+                 status_code=400,
+             )
+-        target_rel = playlists_mod.tasks_rel(target)
+-        save_queue_config_value(tasks_root, "repo", repo_value, target_rel)
+-        await _commit(f"nightshift: set repo {queue_label(target)}")
+-        await _emit("queue_changed", queue=target, payload={"repo": repo_value})
++        await _save_repo(target, repo_value)
+         return JSONResponse({"repo": repo_value})
+ 
+     @app.put("/api/queue/config")
+@@ -1158,6 +1170,7 @@ def register_operator_api(
+         _queue_from_label=_queue_from_label,
+         _all_queues=_all_queues,
+         _queue_repo=_queue_repo,
++        _save_repo=_save_repo,
+         _commit=_commit,
+     )
+ 
+@@ -1410,7 +1423,7 @@ def register_operator_api(
+ 
+         return StreamingResponse(gen(), media_type="text/event-stream")
+ 
+-    register_schedules_api(
++    schedule_ops = register_schedules_api(
+         app,
+         tasks_root=tasks_root,
+         tasks_repo=tasks_repo,
+@@ -1420,6 +1433,16 @@ def register_operator_api(
+         _resolve_queue=_resolve_queue,
+     )
+ 
++    register_janitor_api(
++        app,
++        workspace=workspace,
++        tasks_root=tasks_root,
++        _resolve_queue=_resolve_queue,
++        _queue_exists=_queue_exists,
++        _queue_repo=_queue_repo,
++        _schedules=schedule_ops,
++    )
++
+     # ----- branding -------------------------------------------------------- #
+ 
+     @app.get("/api/info")
+diff --git a/src/nightshift/manager/api_playlists.py b/src/nightshift/manager/api_playlists.py
+index c69cee6..476d948 100644
+--- a/src/nightshift/manager/api_playlists.py
++++ b/src/nightshift/manager/api_playlists.py
+@@ -108,6 +108,7 @@ def register_playlist_api(
+     _queue_from_label: Callable[[str | None], str | None],
+     _all_queues: Callable[[], list[str | None]],
+     _queue_repo: Callable[[str | None], str | None],
++    _save_repo: Callable[[str | None, str | None], Awaitable[None]],
+     _commit: Callable[[str], Awaitable[None]],
+ ) -> None:
+     """Register the playlist and repo endpoints (see module docstring)."""
+@@ -284,11 +285,7 @@ def register_playlist_api(
+                 repo_value = normalize_repo(req.repository)
+             except ValueError as exc:
+                 return JSONResponse({"error": str(exc)}, status_code=400)
+-            save_queue_config_value(
+-                tasks_root, "repo", repo_value, playlists_mod.tasks_rel(current)
+-            )
+-            await _commit(f"nightshift: set repo {queue_label(current)}")
+-            await _emit("queue_changed", queue=current, payload={"repo": repo_value})
++            await _save_repo(current, repo_value)
+         # ``validate`` is the queue's validate command. A whitespace-only value
+         # (or the empty-quote literals) normalizes to "" — a deliberate "disable
+         # validation" signal that never falls back to the inherited default; any
+diff --git a/src/nightshift/manager/api_schedules.py b/src/nightshift/manager/api_schedules.py
+index 8b0f6c7..67e7fc6 100644
+--- a/src/nightshift/manager/api_schedules.py
++++ b/src/nightshift/manager/api_schedules.py
+@@ -5,16 +5,17 @@ from __future__ import annotations
+ 
+ import asyncio
+ from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ 
+-from fastapi import FastAPI
++from fastapi import Depends, FastAPI, HTTPException
+ from fastapi.responses import JSONResponse
+ from pydantic import BaseModel
+ 
++from nightshift import janitor, schedules
+ from nightshift import playlists as playlists_mod
+-from nightshift import schedules
+ from nightshift.git.executor import ExecutorPool
+ from nightshift.git.store import commit_tasks
+ from nightshift.lifecycle import AttemptState, TaskHoldKind
+@@ -33,6 +34,26 @@ class ScheduleResume(BaseModel):
+     delete_failed_run: bool = False
+ 
+ 
++@dataclass(frozen=True)
++class ScheduleOps:
++    """What the Janitor's endpoints share with these."""
++
++    # (queue, commit message, job(tasks_rel)) -> the job's result
++    write: Callable[[str | None, str, Callable[[str], Any]], Awaitable[Any]]
++    # (queue, schedule, delete its failed run?, commit message, job) -> refusal
++    reopen: Callable[..., Awaitable[JSONResponse | None]]
++    # (queue, schedule, open runs) -> the schedule as the UI shows it
++    view: Callable[..., Awaitable[dict[str, Any]]]
++
++
++def _not_janitor(schedule_id: str) -> None:
++    """Refuse the Janitor here, so its limit and settings cannot be bypassed."""
++    try:
++        schedules.refuse_janitor(schedule_id)
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
++
++
+ def rule_view(rule: schedules.Rule) -> dict[str, Any]:
+     """A parsed rule as the fields of the form's Repeat control."""
+     if rule.every is not None:
+@@ -85,7 +106,7 @@ def register_schedules_api(
+     _emit: Callable[..., Awaitable[None]],
+     _executors: ExecutorPool,
+     _resolve_queue: Callable[[str | None], str | None],
+-) -> None:
++) -> ScheduleOps:
+     async def _write(queue: str | None, message: str, job: Callable[[str], Any]) -> Any:
+         """Run ``job(tasks_rel)`` and its commit as one tasks-repo job."""
+         tasks_rel = playlists_mod.tasks_rel(queue)
+@@ -144,6 +165,10 @@ def register_schedules_api(
+             "paused_by": item.paused_by,
+             "error": item.error,
+             "next": [schedules.stamp(s) for s in item.upcoming(now)],
++            "held": (
++                janitor.limit_reason(tasks_root, playlists_mod.tasks_rel(queue))
++                if item.id == schedules.JANITOR_ID and run is None else None
++            ),
+             "clock_ahead": item.last_slot is not None and item.last_slot > now,
+             "playlist_disabled": playlists_mod.is_disabled(tasks_root, queue),
+             "open_run": None if run is None else {
+@@ -161,6 +186,40 @@ def register_schedules_api(
+             ],
+         }
+ 
++    async def _reopen(
++        queue: str | None, schedule_id: str, delete_failed_run: bool,
++        message: str, job: Callable[[str], Any],
++    ) -> JSONResponse | None:
++        """Run ``job``, which makes the schedule active again. A failed run in
++        the way is deleted in the same commit if the operator said so; otherwise
++        this returns the refusal that asks them."""
++        run = schedules.open_runs(
++            tasks_root, playlists_mod.tasks_rel(queue)
++        ).get(schedule_id)
++        if run is None or not await run_failed(_store(), queue, schedule_id, run):
++            await _write(queue, message, job)
++            return None
++        if not delete_failed_run:
++            return JSONResponse(
++                {"error": "its last run is still failed", "failed_run": run.task},
++                status_code=409,
++            )
++        # The failed flag stays on the brief during a retry, so check for one
++        # before deleting the brief from under its worker.
++        if await _is_live(queue, run):
++            return JSONResponse(
++                {"error": "its failed run is being retried; stop it or wait"},
++                status_code=409,
++            )
++
++        def work(tasks_rel: str) -> None:
++            delete_task(tasks_root, run.task, tasks_rel)
++            job(tasks_rel)
++
++        await _write(queue, message, work)
++        await _store().clear_task_state(queue, run.task, reset_progress=True)
++        return None
++
+     def _missing() -> JSONResponse:
+         return JSONResponse({"error": "schedule not found"}, status_code=404)
+ 
+@@ -204,7 +263,7 @@ def register_schedules_api(
+             {**brief, "task": None, "disabled": not item.active, "timing": view}
+         )
+ 
+-    @app.delete("/api/schedules/{schedule_id}")
++    @app.delete("/api/schedules/{schedule_id}", dependencies=[Depends(_not_janitor)])
+     async def delete_schedule(
+         schedule_id: str, queue: str | None = None
+     ) -> JSONResponse:
+@@ -217,7 +276,7 @@ def register_schedules_api(
+             return _missing()
+         return JSONResponse({"deleted": True})
+ 
+-    @app.post("/api/schedules/{schedule_id}/pause")
++    @app.post("/api/schedules/{schedule_id}/pause", dependencies=[Depends(_not_janitor)])
+     async def pause_schedule(
+         schedule_id: str, queue: str | None = None
+     ) -> JSONResponse:
+@@ -230,47 +289,23 @@ def register_schedules_api(
+             return _missing()
+         return JSONResponse({"active": False})
+ 
+-    @app.post("/api/schedules/{schedule_id}/resume")
++    @app.post("/api/schedules/{schedule_id}/resume", dependencies=[Depends(_not_janitor)])
+     async def resume_schedule(
+         schedule_id: str, body: ScheduleResume | None = None,
+         queue: str | None = None,
+     ) -> JSONResponse:
+-        target = _resolve_queue(queue)
+-        run = schedules.open_runs(
+-            tasks_root, playlists_mod.tasks_rel(target)
+-        ).get(schedule_id)
+-        failed = run is not None and await run_failed(
+-            _store(), target, schedule_id, run
+-        )
+-        remove = bool(body and body.delete_failed_run)
+-        if failed and not remove:
+-            return JSONResponse(
+-                {"error": "its last run is still failed", "failed_run": run.task},
+-                status_code=409,
+-            )
+-
+-        # The failed flag stays on the brief during a retry, so check for one
+-        # before deleting the brief from under its worker.
+-        if failed and await _is_live(target, run):
+-            return JSONResponse(
+-                {"error": "its failed run is being retried; stop it or wait"},
+-                status_code=409,
+-            )
+-
+-        def job(tasks_rel: str) -> None:
+-            if failed:
+-                delete_task(tasks_root, run.task, tasks_rel)
+-            schedules.resume(tasks_root, tasks_rel, schedule_id)
+-
+         try:
+-            await _write(target, f"nightshift: resume schedule {schedule_id}", job)
++            refused = await _reopen(
++                _resolve_queue(queue), schedule_id,
++                bool(body and body.delete_failed_run),
++                f"nightshift: resume schedule {schedule_id}",
++                lambda rel: schedules.resume(tasks_root, rel, schedule_id),
++            )
+         except FileNotFoundError:
+             return _missing()
+-        if failed:
+-            await _store().clear_task_state(target, run.task, reset_progress=True)
+-        return JSONResponse({"active": True})
++        return refused or JSONResponse({"active": True})
+ 
+-    @app.post("/api/schedules/{schedule_id}/run")
++    @app.post("/api/schedules/{schedule_id}/run", dependencies=[Depends(_not_janitor)])
+     async def run_schedule(
+         schedule_id: str, queue: str | None = None
+     ) -> JSONResponse:
+@@ -286,7 +321,7 @@ def register_schedules_api(
+             return JSONResponse({"error": str(exc)}, status_code=409)
+         return JSONResponse({"task": task})
+ 
+-    @app.post("/api/schedules/{schedule_id}/reset-position")
++    @app.post("/api/schedules/{schedule_id}/reset-position", dependencies=[Depends(_not_janitor)])
+     async def reset_position(
+         schedule_id: str, queue: str | None = None
+     ) -> JSONResponse:
+@@ -300,3 +335,5 @@ def register_schedules_api(
+         except FileNotFoundError:
+             return _missing()
+         return JSONResponse({"reset": True})
++
++    return ScheduleOps(write=_write, reopen=_reopen, view=_view)
+diff --git a/tests/test_janitor_api.py b/tests/test_janitor_api.py
+new file mode 100644
+index 0000000..549586e
+--- /dev/null
++++ b/tests/test_janitor_api.py
+@@ -0,0 +1,247 @@
++"""The Janitor through the API: the switch and its questions, the settings, the
++inventory and the findings."""
++
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++
++import pytest
++from starlette.testclient import TestClient
++
++from _janitor import AREA, IDEA, brief, swept
++from _schedules import Clock, client_for, finish, queue, tasks_log, tick
++from _workspace import build_workspace, git
++from nightshift import janitor
++
++
++FULL = [{**AREA, "note": ""}, {**IDEA, "note": ""}]
++
++
++@pytest.fixture
++def workspace(tmp_path: Path) -> Path:
++    return build_workspace(
++        tmp_path, tasks={"one": "x", "two": "x"}, repos=("longitude", "other"),
++        queues={"side": {"config": {"repo": "longitude", "order": []}, "tasks": {}}},
++    )
++
++
++def put(client: TestClient, status: int = 200, queue: str = "", **body: Any) -> dict[str, Any]:
++    r = client.put(f"/api/janitor?queue={queue}", json=body)
++    assert r.status_code == status, r.text
++    return r.json()
++
++
++def get(client: TestClient, path: str = "/api/janitor", queue: str = "") -> dict[str, Any]:
++    r = client.get(f"{path}?queue={queue}")
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def commits(workspace: Path) -> int:
++    return int(git(workspace / "nightshift-tasks", "rev-list", "--count", "HEAD"))
++
++
++def find(workspace: Path, *briefs: str) -> None:
++    root = workspace / "nightshift-tasks"
++    block = {"rows": [AREA], "survey": False, "max_findings": 10}
++    report = janitor.check_report({"rows": [swept(AREA)], "findings": list(briefs)}, block)
++    janitor.record(
++        root, "main", run_id=briefs[0], task="_janitor-1", block=block,
++        report=report, now=datetime.now(UTC),
++    )
++
++
++def names(client: TestClient) -> list[str]:
++    return [f["name"] for f in get(client, "/api/findings")["findings"]]
++
++
++def test_the_first_switch_on_is_one_commit_and_a_survey(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        off = get(client)
++        assert not off["on"] and off["timing"]["schedule"] == "daily at 02:00"
++        assert get(client, "/api/findings")["findings"] == []
++        before = commits(workspace)
++        on = put(client, on=True)
++        assert on["on"] and on["timing"]["open_run"]["task"].startswith("_janitor-")
++        assert commits(workspace) == before + 1 and tasks_log(workspace) == ""
++        assert len(queue(client)) == 3
++        # Off keeps the queued run, the settings and the files.
++        assert not put(client, on=False)["on"]
++        assert len(queue(client)) == 3
++
++
++def test_it_needs_an_available_repo(tmp_path: Path) -> None:
++    workspace = build_workspace(tmp_path, tasks={}, main_repo=None, queues={
++        "away": {"config": {"repo": "absent", "order": []}, "tasks": {}},
++    })
++    with client_for(workspace, Clock()) as client:
++        assert "no repository" in get(client)["unavailable"]
++        assert "no repository" in put(client, 400, on=True)["error"]
++        assert "not available" in put(client, 400, queue="away", on=True)["error"]
++        assert client.get("/api/janitor?queue=nowhere").status_code == 404
++        assert client.put("/api/janitor?queue=nowhere", json={}).status_code == 404
++    assert not (workspace / "nightshift-tasks" / "nowhere").exists()
++
++
++def test_settings_are_saved_and_checked(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        saved = put(
++            client, schedule="every 6h", areas_per_run=2, finding_priority=1,
++            instructions="Mind the invoices.",
++        )
++        assert not saved["on"] and saved["timing"]["schedule"] == "every 6h"
++        assert saved["settings"]["areas_per_run"] == 2
++        assert put(client, finding_priority=None)["settings"]["finding_priority"] is None
++        assert "from 1 to 5" in put(client, 400, areas_per_run=6)["error"]
++        assert "error" in put(client, 400, schedule="sometimes")
++        assert get(client)["settings"]["areas_per_run"] == 2
++
++
++def test_the_pace_of_a_full_pass(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client, schedule="every 12h", areas_per_run=2)
++        rows = [{"kind": "area", "name": f"src/{i}"} for i in range(5)]
++        r = client.put("/api/janitor/inventory?queue=", json={"rows": rows})
++        assert r.json()["pace"] == {"runs_per_day": 2.0, "days": 1.5}
++
++
++def test_a_new_repo_turns_it_off_and_asks_about_the_inventory(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client, on=True)
++        client.put("/api/janitor/inventory?queue=", json={"rows": FULL})
++        before = commits(workspace)
++        client.put("/api/queue/repo?queue=", json={"repo": "longitude"})
++        assert get(client)["on"]
++        client.put("/api/queue/repo?queue=", json={"repo": "other"})
++        assert not get(client)["on"] and commits(workspace) == before + 1
++        assert put(client, 409, on=True)["inventory_repo"] == "longitude"
++        kept = put(client, on=True, new_inventory=False)["inventory"]
++        assert kept["repo"] == "other" and len(kept["rows"]) == 2
++        # The other way to change a playlist's repo.
++        put(client, queue="side", on=True)
++        client.put("/api/playlists/side", json={"repository": "other"})
++        assert not get(client, queue="side")["on"]
++
++
++def test_a_failed_run_pauses_it_and_resume_asks(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client, on=True)
++        run = get(client)["timing"]["open_run"]["task"]
++        path = workspace / "nightshift-tasks" / "main" / f"{run}.md"
++        path.write_text(path.read_text().replace("---\n", "---\nfailed: true\n", 1))
++        tick(client)
++        state = get(client)
++        assert state["on"] and not state["timing"]["active"]
++        assert state["timing"]["paused_by"] == run and state["timing"]["open_run"]["failed"]
++        r = client.post("/api/janitor/resume?queue=")
++        assert r.status_code == 409 and r.json()["failed_run"] == run
++        # So does turning it off and on again.
++        put(client, on=False)
++        assert put(client, 409, on=True)["failed_run"] == run
++        assert put(client, on=True, delete_failed_run=True)["timing"]["active"]
++        assert not path.exists()
++
++
++def test_run_now_is_refused_at_the_limit(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        assert client.post("/api/janitor/run?queue=").status_code == 404
++        put(client, max_open=1)
++        find(workspace, brief())
++        r = client.post("/api/janitor/run?queue=")
++        assert r.status_code == 409
++        assert r.json()["error"] == "Waiting: 1 open (1 in FINDINGS, 0 in Up Next)"
++        assert get(client)["timing"]["held"] == r.json()["error"]
++        put(client, max_open=5)
++        assert client.post("/api/janitor/run?queue=").status_code == 200
++
++
++def test_the_schedule_endpoints_do_not_change_it(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client, on=True)
++        base = "/api/schedules/_janitor"
++        (row,) = client.get("/api/schedules?queue=").json()
++        assert row["id"] == "_janitor"
++        calls = [client.delete(f"{base}?queue="), client.patch(
++            f"{base}?queue=", json={"schedule": None}
++        ), client.patch(
++            f"{base}?queue=", json={"schedule": "every 1h", "timezone": "UTC"}
++        )]
++        for action in ("pause", "resume", "run", "reset-position"):
++            calls.append(client.post(f"{base}/{action}?queue="))
++        assert [r.status_code for r in calls] == [400] * 7
++        assert get(client)["timing"]["schedule"] == "daily at 02:00"
++
++
++def test_findings_are_ordered_edited_promoted_and_removed(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client)
++        find(workspace, brief("A"), brief("B"), brief("C"), brief("D"))
++        client.put("/api/findings/order?queue=", json={"names": ["d", "c", "b", "a"]})
++        assert names(client) == ["d", "c", "b", "a"]
++        # Opening and editing one leaves it where it is.
++        assert get(client, "/api/findings/b")["title"] == "B"
++        edit = {"title": "B2", "body": "New text."}
++        assert client.put("/api/findings/b?queue=", json=edit).status_code == 200
++        opened = get(client, "/api/findings/b")
++        assert opened["title"] == "B2" and opened["body"].strip() == "New text."
++        assert names(client) == ["d", "c", "b", "a"]
++        before = commits(workspace)
++        r = client.post(
++            "/api/findings/promote?queue=", json={"names": ["a", "c"], "before": "two"}
++        )
++        assert r.json() == {"tasks": ["c", "a"]}
++        assert queue(client) == ["one", "c", "a", "two"]
++        r = client.post("/api/findings/remove?queue=", json={"names": ["b", "gone"]})
++        assert r.json() == {"removed": ["b"]}
++        assert names(client) == ["d"] and get(client)["removed"] == 1
++        assert commits(workspace) == before + 2
++        assert client.delete("/api/janitor/removed?queue=").json()["removed"] == 0
++        # The task it was dropped on has gone: nothing moves.
++        r = client.post(
++            "/api/findings/promote?queue=", json={"names": ["d"], "before": "gone"}
++        )
++        assert r.status_code == 409 and names(client) == ["d"]
++        assert client.get("/api/findings/..%2Fone?queue=").status_code == 404
++        assert client.get("/api/findings/nope?queue=").status_code == 404
++
++
++def test_turning_auto_promote_on_promotes_what_waits(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client)
++        find(workspace, brief("A"), brief("B", "needs_decision: true\n"))
++        before = commits(workspace)
++        put(client, auto_promote=True)
++        assert names(client) == [] and commits(workspace) == before + 1
++        disabled = {t["task"]: t["disabled"] for t in client.get("/api/queue?queue=").json()}
++        assert disabled == {"one": False, "two": False, "a": False, "b": True}
++
++
++def test_a_promoted_finding_runs_as_an_ordinary_task(tmp_path: Path) -> None:
++    workspace = build_workspace(tmp_path, tasks={})
++    with client_for(workspace, Clock()) as client:
++        put(client)
++        find(workspace, brief("A"))
++        client.post("/api/findings/promote?queue=", json={"names": ["a"]})
++        assert finish(client) == "a"
++
++
++def test_a_damaged_file_is_reported(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client, on=True)
++        folder = workspace / "nightshift-tasks" / "main" / "janitor"
++        (folder / "findings.json").write_text("{oops")
++        r = client.get("/api/findings?queue=")
++        assert r.status_code == 409 and "findings.json" in r.json()["error"]
++        (folder / "inventory.json").write_text(json.dumps([]))
++        assert client.get("/api/janitor?queue=").status_code == 409
++
++
++def test_renaming_the_playlist_keeps_it(workspace: Path) -> None:
++    with client_for(workspace, Clock()) as client:
++        put(client, queue="side", on=True, areas_per_run=3)
++        client.put("/api/playlists/side", json={"name": "renamed"})
++        kept = get(client, queue="renamed")
++        assert kept["on"] and kept["settings"]["areas_per_run"] == 3

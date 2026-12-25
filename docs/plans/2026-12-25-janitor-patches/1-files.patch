@@ -1,0 +1,1350 @@
+diff --git a/src/nightshift/janitor.py b/src/nightshift/janitor.py
+new file mode 100644
+index 0000000..3680f3d
+--- /dev/null
++++ b/src/nightshift/janitor.py
+@@ -0,0 +1,771 @@
++"""The Janitor: a playlist's built-in, scheduled code review
++(docs/specs/2026-12-25-janitor-spec.md).
++
++It is the schedule with the reserved id ``_janitor`` plus a ``janitor/`` folder
++beside it, holding the inventory of things to review and the findings that wait
++for the operator. This module owns those files, the choice of rows, the check of
++a run's report and its recording; it knows nothing about HTTP or the store.
++
++As in :mod:`nightshift.schedules`, a function that writes leaves the write
++uncommitted. The caller runs it and the commit in one tasks-repo executor job.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from dataclasses import dataclass, field
++from datetime import datetime
++from pathlib import Path
++from typing import Any
++from zoneinfo import ZoneInfo
++
++from nightshift import playlists, schedules
++from nightshift.queue_config import (
++    SORT_MANUAL,
++    order_stems,
++    reorder_queue,
++)
++from nightshift.schedules import JANITOR_ID, stamp
++from nightshift.spawn_daily import (
++    MAX_PRIORITY,
++    MIN_PRIORITY,
++    is_completed,
++    load_queue_config,
++    slugify,
++    split_frontmatter,
++)
++from nightshift.task_files import (
++    read_task,
++    render_new_brief,
++    resolve_title,
++    rewrite_brief,
++    set_frontmatter_text,
++)
++
++
++JANITOR_DIR = "janitor"
++KINDS = ("concept", "area")
++# A finding, and the task it becomes, name the run that found it.
++FOUND_BY = "found_by"
++DEFAULT_RULE = "daily at 02:00"
++# setting -> (default, lowest, highest)
++LIMITS = {
++    "areas_per_run": (1, 1, 5),
++    "max_findings": (3, 1, 10),
++    "max_open": (20, 1, 100),
++}
++REPORT_MAX_BYTES = 256 * 1024
++_RECORDED_KEPT = 50
++_LOCATION = re.compile(r"\S.*:\d+(-\d+)?")
++
++
++# --------------------------------------------------------------------------- #
++# Files
++# --------------------------------------------------------------------------- #
++
++
++def _dir(tasks_root: Path, tasks_rel: str) -> Path:
++    return tasks_root / tasks_rel / JANITOR_DIR
++
++
++def _findings_rel(tasks_rel: str) -> str:
++    return f"{tasks_rel}/{JANITOR_DIR}/findings"
++
++
++def _settings_path(tasks_root: Path, tasks_rel: str) -> Path:
++    return tasks_root / tasks_rel / schedules.SCHEDULES_DIR / f"{JANITOR_ID}.md"
++
++
++def _read_json(path: Path) -> dict[str, Any]:
++    """An absent file is empty. A damaged one raises: treating it as empty would
++    let the next write destroy an inventory or a list of removed findings."""
++    if not path.exists():
++        return {}
++    data = json.loads(path.read_text())
++    if not isinstance(data, dict):
++        raise ValueError(f"{path.name} is not a JSON object")
++    return data
++
++
++def _write_json(path: Path, data: dict[str, Any]) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
++
++
++def _free_name(name: str, *directories: Path) -> str:
++    candidate, n = name, 2
++    while any((d / f"{candidate}.md").exists() for d in directories):
++        candidate, n = f"{name}-{n}", n + 1
++    return candidate
++
++
++# --------------------------------------------------------------------------- #
++# Settings
++# --------------------------------------------------------------------------- #
++
++
++@dataclass(frozen=True)
++class Settings:
++    areas_per_run: int
++    max_findings: int
++    max_open: int
++    auto_promote: bool
++    finding_priority: int | None
++    instructions: str
++
++
++def _whole(value: object) -> int | None:
++    return value if isinstance(value, int) and not isinstance(value, bool) else None
++
++
++def read_settings(tasks_root: Path, tasks_rel: str = "main") -> Settings:
++    """The playlist's settings, with defaults for whatever is not set. A number
++    edited by hand to something out of range is brought back into it."""
++    path = _settings_path(tasks_root, tasks_rel)
++    meta, body = split_frontmatter(path.read_text()) if path.is_file() else ({}, "")
++    numbers = {}
++    for key, (default, low, high) in LIMITS.items():
++        value = _whole(meta.get(key))
++        numbers[key] = default if value is None else max(low, min(high, value))
++    priority = _whole(meta.get("finding_priority"))
++    return Settings(
++        **numbers,
++        auto_promote=meta.get("auto_promote") is True,
++        finding_priority=priority,
++        instructions=body.strip(),
++    )
++
++
++def _host_timezone() -> str:
++    """The manager host's IANA zone, or UTC when it cannot be told."""
++    target = Path("/etc/localtime").resolve().as_posix()
++    name = target.partition("zoneinfo/")[2]
++    try:
++        return ZoneInfo(name).key
++    except (KeyError, ValueError, OSError):
++        return "UTC"
++
++
++def _checked(changes: dict[str, Any]) -> dict[str, Any]:
++    """Settings as frontmatter changes, or ``ValueError`` for the form."""
++    out: dict[str, Any] = {}
++    for key, value in changes.items():
++        if key in LIMITS:
++            _, low, high = LIMITS[key]
++            if _whole(value) is None or not low <= value <= high:
++                label = key.replace("_", " ")
++                raise ValueError(f"{label} must be a whole number from {low} to {high}")
++            out[key] = value
++        elif key == "auto_promote":
++            out[key] = True if value else None
++        elif key == "finding_priority":
++            if value is not None and (
++                _whole(value) is None or not MIN_PRIORITY <= value <= MAX_PRIORITY
++            ):
++                raise ValueError(
++                    f"priority must be from {MIN_PRIORITY} to {MAX_PRIORITY}"
++                )
++            out[key] = value
++        elif key == "instructions":
++            out["body"] = str(value or "")
++        else:
++            raise ValueError(f"not a janitor setting: {key}")
++    return out
++
++
++def save_settings(
++    tasks_root: Path, tasks_rel: str, changes: dict[str, Any], *,
++    now: datetime, on: bool | None = None,
++    schedule: str | None = None, timezone: str | None = None,
++    repo: str | None = None, new_inventory: bool = False,
++) -> str | None:
++    """Save settings and the switch; return the first run's name if this queued
++    one. The first save creates the playlist's janitor files."""
++    edits = _checked(changes)
++    path = _settings_path(tasks_root, tasks_rel)
++    current = (
++        schedules.read_schedule(tasks_root, tasks_rel, JANITOR_ID)
++        if path.is_file() else None
++    )
++    rule = schedule or (current.rule_text if current else DEFAULT_RULE)
++    zone = timezone or (current.timezone if current else _host_timezone())
++    schedules.parse_rule(rule)
++    schedules.parse_timezone(zone)
++    if current is None:
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text("---\ntitle: Janitor\n---\n")
++        on = bool(on)
++    if on is not None:
++        edits["disabled"] = not on
++    schedules.update_schedule(
++        tasks_root, tasks_rel, JANITOR_ID, changes=edits,
++        rule=rule, timezone=zone, no_change="success", now=now,
++    )
++    folder = _dir(tasks_root, tasks_rel)
++    index = folder / "findings.json"
++    if not index.exists():
++        _write_json(index, {"order": [], "removed": []})
++    if on:
++        inventory = _read_json(folder / "inventory.json")
++        rows = [] if new_inventory else inventory.get("rows") or []
++        _write_json(folder / "inventory.json", {"repo": repo, "rows": rows})
++    if read_settings(tasks_root, tasks_rel).auto_promote:
++        promote_all(tasks_root, tasks_rel)
++    first = current is None or not current.last_task or new_inventory
++    if (
++        on and first
++        and JANITOR_ID not in schedules.open_runs(tasks_root, tasks_rel)
++        and limit_reason(tasks_root, tasks_rel) is None
++    ):
++        return schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
++    return None
++
++
++def turn_off(tasks_root: Path, tasks_rel: str) -> bool:
++    """The operator's off switch, also used when the playlist's repo changes.
++    False if there was nothing to turn off."""
++    if not _settings_path(tasks_root, tasks_rel).is_file():
++        return False
++    current = schedules.read_schedule(tasks_root, tasks_rel, JANITOR_ID)
++    if current.paused_reason == schedules.BY_OPERATOR:
++        return False
++    schedules.pause(tasks_root, tasks_rel, JANITOR_ID)
++    return True
++
++
++# --------------------------------------------------------------------------- #
++# Inventory
++# --------------------------------------------------------------------------- #
++
++
++def _row(raw: object) -> dict[str, str]:
++    """A row's identity, or ``ValueError``. Names keep their spelling."""
++    if not isinstance(raw, dict):
++        raise ValueError("an inventory row must be an object with kind and name")
++    kind, name = str(raw.get("kind") or ""), " ".join(str(raw.get("name") or "").split())
++    if kind not in KINDS:
++        raise ValueError(f"a row's kind must be concept or area, not {kind!r}")
++    if not name:
++        raise ValueError("a row needs a name")
++    return {"kind": kind, "name": name}
++
++
++def _key(row: dict[str, Any]) -> tuple[str, str]:
++    """What makes two rows the same; ``src/a/`` is ``src/a``."""
++    name = str(row.get("name"))
++    return str(row.get("kind")), name.rstrip("/") or name
++
++
++def _new_row(row: dict[str, str]) -> dict[str, str]:
++    return {**row, "last_swept": "", "last_commit": "", "note": ""}
++
++
++def inventory(tasks_root: Path, tasks_rel: str = "main") -> dict[str, Any]:
++    """``{repo, rows}``: ``repo`` is the one the rows describe."""
++    data = _read_json(_dir(tasks_root, tasks_rel) / "inventory.json")
++    return {"repo": data.get("repo"), "rows": list(data.get("rows") or [])}
++
++
++def choose_rows(rows: list[dict[str, Any]], count: int) -> list[dict[str, str]]:
++    """The ``count`` rows reviewed longest ago; ``sorted`` keeps list order for
++    ties, so of the rows never swept the highest goes first."""
++    oldest = sorted(rows, key=lambda row: str(row.get("last_swept") or ""))
++    return [{"kind": r["kind"], "name": r["name"], "note": r.get("note") or ""}
++            for r in oldest[:count]]
++
++
++def edit_inventory(
++    tasks_root: Path, tasks_rel: str, *,
++    rows: list[dict[str, Any]], removed: list[dict[str, Any]],
++) -> None:
++    """Apply the operator's edits. They are changes rather than the whole list,
++    so rows a run added while the page was open are not lost. A row with ``was``
++    is that row edited, and keeps its history."""
++    data = inventory(tasks_root, tasks_rel)
++    gone = {_key(_row(r)) for r in removed}
++    current = [r for r in data["rows"] if _key(r) not in gone]
++    for raw in rows:
++        wanted = _row(raw)
++        old = _key(_row(raw["was"])) if raw.get("was") else None
++        target = next((r for r in current if _key(r) == old), None) if old else None
++        if any(_key(r) == _key(wanted) and r is not target for r in current):
++            raise ValueError(f"{wanted['name']} is already in the inventory")
++        if target is None:
++            target = _new_row(wanted)
++            current.append(target)
++        target |= wanted
++        if "note" in raw:
++            target["note"] = str(raw["note"] or "").strip()
++    _write_json(
++        _dir(tasks_root, tasks_rel) / "inventory.json", {**data, "rows": current}
++    )
++
++
++# --------------------------------------------------------------------------- #
++# Findings
++# --------------------------------------------------------------------------- #
++
++
++def _index(tasks_root: Path, tasks_rel: str) -> dict[str, Any]:
++    return _read_json(_dir(tasks_root, tasks_rel) / "findings.json")
++
++
++def _save_index(tasks_root: Path, tasks_rel: str, index: dict[str, Any]) -> None:
++    _write_json(_dir(tasks_root, tasks_rel) / "findings.json", index)
++
++
++def _finding_path(tasks_root: Path, tasks_rel: str, name: str) -> Path:
++    base = (tasks_root / _findings_rel(tasks_rel)).resolve()
++    path = (base / f"{name}.md").resolve()
++    if path.parent != base or not path.is_file():
++        raise FileNotFoundError(name)
++    return path
++
++
++def _locations(meta: dict[str, Any]) -> list[str]:
++    return [p.strip() for p in str(meta.get("locations") or "").split(",") if p.strip()]
++
++
++def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
++    """The findings that wait for the operator, in order."""
++    index = _index(tasks_root, tasks_rel)
++    rank = {name: i for i, name in enumerate(index.get("order") or [])}
++    latest = (index.get("last_run") or {}).get("task")
++    out = []
++    for path in (tasks_root / _findings_rel(tasks_rel)).glob("*.md"):
++        meta = split_frontmatter(path.read_text(errors="replace"))[0]
++        found_by = str(meta.get(FOUND_BY) or "")
++        out.append({
++            "name": path.stem,
++            "title": resolve_title(path.stem, meta),
++            "locations": _locations(meta),
++            "needs_decision": meta.get("needs_decision") is True,
++            FOUND_BY: found_by,
++            "found_at": str(meta.get("found_at") or ""),
++            "new": bool(latest) and found_by == latest,
++        })
++    return sorted(out, key=lambda f: (rank.get(f["name"], len(rank)), f["name"]))
++
++
++def last_run(tasks_root: Path, tasks_rel: str = "main") -> dict[str, Any] | None:
++    """What the latest recorded run reviewed and how many findings it had."""
++    return _index(tasks_root, tasks_rel).get("last_run")
++
++
++def removed_count(tasks_root: Path, tasks_rel: str = "main") -> int:
++    return len(_index(tasks_root, tasks_rel).get("removed") or [])
++
++
++def read_finding(tasks_root: Path, tasks_rel: str, name: str) -> dict[str, Any]:
++    """One finding in :func:`read_task`'s shape, for the task page."""
++    _finding_path(tasks_root, tasks_rel, name)
++    return read_task(tasks_root, name, _findings_rel(tasks_rel), config_rel=tasks_rel)
++
++
++def edit_finding(
++    tasks_root: Path, tasks_rel: str, name: str, *, title: str, body: str
++) -> None:
++    path = _finding_path(tasks_root, tasks_rel, name)
++    path.write_text(
++        rewrite_brief(path.read_text(errors="replace"), {"title": title, "body": body})
++    )
++
++
++def reorder_findings(tasks_root: Path, tasks_rel: str, names: list[str]) -> None:
++    """Set the order; names not given keep theirs, after the ones that are."""
++    present = [f["name"] for f in findings(tasks_root, tasks_rel)]
++    wanted = [n for n in dict.fromkeys(names) if n in present]
++    order = [*wanted, *(n for n in present if n not in wanted)]
++    _save_index(
++        tasks_root, tasks_rel, {**_index(tasks_root, tasks_rel), "order": order}
++    )
++
++
++def _take(tasks_root: Path, tasks_rel: str, names: list[str]) -> list[dict[str, Any]]:
++    """The named findings that still exist, in FINDINGS order. One already
++    promoted or removed in another tab is skipped, not an error."""
++    wanted = set(names)
++    return [f for f in findings(tasks_root, tasks_rel) if f["name"] in wanted]
++
++
++def _forget_order(tasks_root: Path, tasks_rel: str, taken: list[dict[str, Any]]) -> None:
++    names = {f["name"] for f in taken}
++    index = _index(tasks_root, tasks_rel)
++    index["order"] = [n for n in index.get("order") or [] if n not in names]
++    _save_index(tasks_root, tasks_rel, index)
++
++
++def promote(
++    tasks_root: Path, tasks_rel: str, names: list[str], *, before: str | None = None
++) -> list[str]:
++    """Move findings to Up Next, at the end or before the task ``before``, and
++    return the new tasks' names. One that needs a decision arrives disabled."""
++    queue_dir = tasks_root / tasks_rel
++    stems = [p.stem for p in queue_dir.glob("*.md")]
++    order = order_stems(tasks_root, stems, tasks_rel, sort=SORT_MANUAL)
++    if before is not None and before not in order:
++        raise ValueError("the task you dropped it on is no longer in Up Next")
++    taken = _take(tasks_root, tasks_rel, names)
++    if not taken:
++        return []
++    priority = read_settings(tasks_root, tasks_rel).finding_priority
++    created: list[str] = []
++    for finding in taken:
++        source = _finding_path(tasks_root, tasks_rel, finding["name"])
++        changes: dict[str, object | None] = {
++            "disabled": True if finding["needs_decision"] else None,
++        }
++        if priority is not None:
++            changes["priority"] = priority
++        name = _free_name(finding["name"], queue_dir)
++        (queue_dir / f"{name}.md").write_text(
++            set_frontmatter_text(source.read_text(errors="replace"), changes)
++        )
++        source.unlink()
++        created.append(name)
++    at = len(order) if before is None else order.index(before)
++    reorder_queue(tasks_root, [*order[:at], *created, *order[at:]], tasks_rel)
++    _forget_order(tasks_root, tasks_rel, taken)
++    return created
++
++
++def promote_all(tasks_root: Path, tasks_rel: str) -> list[str]:
++    names = [f["name"] for f in findings(tasks_root, tasks_rel)]
++    return promote(tasks_root, tasks_rel, names)
++
++
++def remove(
++    tasks_root: Path, tasks_rel: str, names: list[str], *, now: datetime
++) -> list[str]:
++    """Delete findings and remember them, so later runs do not report them."""
++    taken = _take(tasks_root, tasks_rel, names)
++    if not taken:
++        return []
++    for finding in taken:
++        _finding_path(tasks_root, tasks_rel, finding["name"]).unlink()
++    _forget_order(tasks_root, tasks_rel, taken)
++    index = _index(tasks_root, tasks_rel)
++    index["removed"] = [*(index.get("removed") or []), *(
++        {"title": f["title"], "locations": f["locations"], "removed_at": stamp(now)}
++        for f in taken
++    )]
++    _save_index(tasks_root, tasks_rel, index)
++    return [f["name"] for f in taken]
++
++
++def forget_removed(tasks_root: Path, tasks_rel: str) -> None:
++    index = _index(tasks_root, tasks_rel)
++    _save_index(tasks_root, tasks_rel, {**index, "removed": []})
++
++
++# --------------------------------------------------------------------------- #
++# Runs
++# --------------------------------------------------------------------------- #
++
++
++def open_work(tasks_root: Path, tasks_rel: str = "main") -> dict[str, int]:
++    """Findings waiting, and promoted ones not finished, disabled included."""
++    queued = 0
++    for path in (tasks_root / tasks_rel).glob("*.md"):
++        meta = split_frontmatter(path.read_text(errors="replace"))[0]
++        queued += bool(meta.get(FOUND_BY)) and not is_completed(meta)
++    waiting = len(list((tasks_root / _findings_rel(tasks_rel)).glob("*.md")))
++    return {"findings": waiting, "queued": queued}
++
++
++def limit_reason(tasks_root: Path, tasks_rel: str = "main") -> str | None:
++    """Why no run may be created now, or None."""
++    count = open_work(tasks_root, tasks_rel)
++    total = count["findings"] + count["queued"]
++    if total < read_settings(tasks_root, tasks_rel).max_open:
++        return None
++    return (
++        f"Waiting: {total} open ({count['findings']} in FINDINGS, "
++        f"{count['queued']} in Up Next)"
++    )
++
++
++def fire(tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime) -> str | None:
++    """:func:`schedules.fire`, held back by the limit on open work. A run that is
++    already in the queue is still recorded, which is all fire() does then."""
++    if (
++        limit_reason(tasks_root, tasks_rel) is not None
++        and schedule_id not in schedules.open_runs(tasks_root, tasks_rel)
++    ):
++        return None
++    return schedules.fire(tasks_root, tasks_rel, schedule_id, now)
++
++
++def run_now(tasks_root: Path, tasks_rel: str, now: datetime) -> str:
++    if reason := limit_reason(tasks_root, tasks_rel):
++        raise ValueError(reason)
++    return schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
++
++
++def is_run(meta: dict[str, Any]) -> bool:
++    return meta.get("kind") == schedules.RUN_KIND and meta.get("schedule") == JANITOR_ID
++
++
++def filed_work(tasks_root: Path, repo: str) -> list[dict[str, Any]]:
++    """Everything already filed for ``repo`` in any playlist, so that a run does
++    not report it again: tasks in Up Next, open findings, removed findings."""
++    out: list[dict[str, Any]] = []
++    for name in (None, *(p["name"] for p in playlists.list_playlists(tasks_root))):
++        tasks_rel = playlists.tasks_rel(name)
++        default = load_queue_config(tasks_root, tasks_rel).get("repo")
++        for path in sorted((tasks_root / tasks_rel).glob("*.md")):
++            meta = split_frontmatter(path.read_text(errors="replace"))[0]
++            if (meta.get("repo") or default) != repo or is_run(meta) or is_completed(meta):
++                continue
++            out.append({
++                "state": "queued", "title": resolve_title(path.stem, meta),
++                "locations": _locations(meta),
++            })
++        if default != repo:
++            continue
++        out += (
++            {"state": "found", "title": f["title"], "locations": f["locations"]}
++            for f in findings(tasks_root, tasks_rel)
++        )
++        out += (
++            {"state": "removed", "title": r["title"], "locations": r["locations"]}
++            for r in _index(tasks_root, tasks_rel).get("removed") or []
++        )
++    return out
++
++
++def work_block(
++    tasks_root: Path, tasks_rel: str, repo: str, prompt_text: str
++) -> dict[str, Any]:
++    """The janitor part of a run's work order. ``rows`` and ``max_findings`` are
++    also kept on the attempt, because the report is checked against them."""
++    settings = read_settings(tasks_root, tasks_rel)
++    rows = choose_rows(inventory(tasks_root, tasks_rel)["rows"], settings.areas_per_run)
++    return {
++        "rows": rows,
++        "survey": not rows,
++        "max_findings": settings.max_findings,
++        "prompt_text": prompt_text,
++        "instructions": settings.instructions,
++        "filed": filed_work(tasks_root, repo),
++    }
++
++
++def persisted_block(block: dict[str, Any]) -> dict[str, Any]:
++    return {key: block[key] for key in ("rows", "survey", "max_findings")}
++
++
++# --------------------------------------------------------------------------- #
++# The report
++# --------------------------------------------------------------------------- #
++
++
++@dataclass(frozen=True)
++class Sweep:
++    row: dict[str, str]
++    note: str
++    # The rows that replace it, each with whether this run reviewed it.
++    split: list[tuple[dict[str, str], bool]] = field(default_factory=list)
++
++
++@dataclass(frozen=True)
++class Finding:
++    title: str
++    locations: list[str]
++    needs_decision: bool
++    body: str
++
++
++@dataclass(frozen=True)
++class Report:
++    commit: str
++    sweeps: list[Sweep]
++    add: list[dict[str, str]]
++    retire: list[dict[str, str]]
++    findings: list[Finding]
++
++
++def read_report(directory: Path) -> dict[str, Any]:
++    """The files an agent left in ``directory``, as the report a worker submits:
++    ``report.json``, and one Markdown brief per finding in filename order."""
++    path = directory / "report.json"
++    if not path.is_file():
++        raise ValueError("the run wrote no report.json")
++    try:
++        data = _read_json(path)
++    except ValueError as exc:
++        raise ValueError(f"report.json is not valid: {exc}") from exc
++    briefs = sorted((directory / "findings").glob("*.md"))
++    return {**data, "findings": [p.read_text(errors="replace") for p in briefs]}
++
++
++def _unquoted(text: str) -> str:
++    text = text.strip()
++    quoted = len(text) > 1 and text[0] == text[-1] and text[0] in "\"'`"
++    return text[1:-1].strip() if quoted else text
++
++
++def _finding(text: object) -> Finding:
++    """Read one finding. ``locations`` may be on one line or a YAML-style list,
++    which :func:`split_frontmatter` does not read."""
++    text = str(text or "")
++    meta, body = split_frontmatter(text)
++    title = _unquoted(str(meta.get("title") or "")).replace("---", "—")
++    if not title:
++        raise ValueError("a finding has no title")
++    raw: list[str] = []
++    inside = False
++    for line in text.split("---", 2)[1].splitlines():
++        if line.startswith("locations:"):
++            inside = True
++            raw += line.partition(":")[2].strip().strip("[]").split(",")
++        elif inside and line.strip().startswith("- "):
++            raw.append(line.strip()[2:])
++        elif line.strip():
++            inside = False
++    locations = [loc for part in raw if (loc := _unquoted(part))]
++    if not locations or any(not _LOCATION.fullmatch(loc) for loc in locations):
++        raise ValueError(f"the finding {title!r} needs locations, each as file:line")
++    if not body.strip():
++        raise ValueError(f"the finding {title!r} has no text")
++    return Finding(title, locations, meta.get("needs_decision") is True, body.strip())
++
++
++def _list(report: dict[str, Any], key: str) -> list[Any]:
++    value = report.get(key) or []
++    if not isinstance(value, list):
++        raise ValueError(f"{key} must be a list")
++    return value
++
++
++def check_report(report: object, block: dict[str, Any]) -> Report:
++    """The report in checked form, or ``ValueError`` saying what is wrong. The
++    whole report is refused, so a row is never recorded as swept while its
++    findings are lost."""
++    if not isinstance(report, dict):
++        raise ValueError("the run returned no janitor report")
++    if len(json.dumps(report).encode()) > REPORT_MAX_BYTES:
++        raise ValueError(f"the report is larger than {REPORT_MAX_BYTES // 1024} KB")
++    retire = [_row(r) for r in _list(report, "retire")]
++    add = [_row(r) for r in _list(report, "add")]
++    chosen = {_key(r) for r in block["rows"]}
++    sweeps: dict[tuple[str, str], Sweep] = {}
++    for raw in _list(report, "rows"):
++        row = _row(raw)
++        if _key(row) not in chosen:
++            raise ValueError(f"{row['name']} was not one of the rows to review")
++        note = " ".join(str(raw.get("note") or "").split())
++        if not note:
++            raise ValueError(f"the row {row['name']} has no note")
++        if raw.get("reviewed") not in ("all", "part"):
++            raise ValueError(f"the row {row['name']} must say reviewed: all or part")
++        split = [(_row(p), p.get("reviewed") is True) for p in _list(raw, "split")]
++        if raw["reviewed"] == "part" and all(done for _, done in split):
++            raise ValueError(
++                f"the row {row['name']} was reviewed in part, so split must name "
++                "what is left"
++            )
++        sweeps[_key(row)] = Sweep(row, note, split)
++    if missing := chosen - set(sweeps) - {_key(r) for r in retire}:
++        raise ValueError(f"the report leaves out the row {sorted(missing)[0][1]}")
++    items = _list(report, "findings")
++    if block["survey"]:
++        if not add:
++            raise ValueError("the survey returned no rows")
++        if items:
++            raise ValueError("a survey reports no findings")
++    if len(items) > block["max_findings"]:
++        raise ValueError(
++            f"{len(items)} findings, but the limit is {block['max_findings']}"
++        )
++    return Report(
++        commit=str(report.get("commit") or ""), sweeps=list(sweeps.values()),
++        add=add, retire=retire, findings=[_finding(text) for text in items],
++    )
++
++
++def _update_rows(
++    rows: list[dict[str, Any]], report: Report, now: datetime
++) -> list[dict[str, Any]]:
++    """The inventory after a run. A row the operator removed meanwhile stays
++    removed: only rows still there are touched."""
++    swept = {_key(s.row): s for s in report.sweeps}
++    retired = {_key(r) for r in report.retire}
++    done = {"last_swept": stamp(now), "last_commit": report.commit}
++    out: list[dict[str, Any]] = []
++    for row in rows:
++        sweep = swept.get(_key(row))
++        if _key(row) in retired:
++            continue
++        if sweep is None:
++            out.append(row)
++        elif not sweep.split:
++            out.append({**row, **done, "note": sweep.note})
++        else:
++            out += (
++                {**part, **done, "note": sweep.note} if reviewed else _new_row(part)
++                for part, reviewed in sweep.split
++            )
++    out += (_new_row(r) for r in report.add)
++    unique: dict[tuple[str, str], dict[str, Any]] = {}
++    for row in out:
++        unique.setdefault(_key(row), row)
++    return list(unique.values())
++
++
++def record(
++    tasks_root: Path, tasks_rel: str, *, run_id: str, task: str,
++    block: dict[str, Any], report: Report, now: datetime,
++) -> dict[str, Any]:
++    """Write a run's findings and inventory, promote if the playlist says so, and
++    return ``{findings, promoted}`` as counts.
++
++    ``run_id`` is remembered in the same write, so doing this again for the same
++    run, even after the operator has promoted or removed its findings, changes
++    nothing.
++
++    The order of the writes covers a crash between them. Findings not yet in the
++    index are leftovers, cleared by the next attempt; rows are marked reviewed
++    last, so at worst a row is reviewed again."""
++    index = _index(tasks_root, tasks_rel)
++    recorded = index.get("recorded") or {}
++    auto = read_settings(tasks_root, tasks_rel).auto_promote
++    if run_id in recorded:
++        if auto:
++            promote_all(tasks_root, tasks_rel)
++        return recorded[run_id]
++    folder = _dir(tasks_root, tasks_rel) / "findings"
++    folder.mkdir(parents=True, exist_ok=True)
++    for waiting in findings(tasks_root, tasks_rel):
++        if waiting[FOUND_BY] == task and waiting["name"] not in (index.get("order") or []):
++            (folder / f"{waiting['name']}.md").unlink()
++    names: list[str] = []
++    for finding in report.findings:
++        name = _free_name(slugify(finding.title), folder, tasks_root / tasks_rel)
++        text = rewrite_brief(render_new_brief(finding.title, finding.body), {
++            "locations": ", ".join(finding.locations),
++            "needs_decision": True if finding.needs_decision else None,
++            FOUND_BY: task,
++            "found_at": stamp(now),
++        })
++        (folder / f"{name}.md").write_text(text)
++        names.append(name)
++    result = {"findings": len(names), "promoted": len(names) if auto else 0}
++    index["order"] = [*(index.get("order") or []), *names]
++    index["last_run"] = {
++        "task": task, "at": stamp(now), "survey": block["survey"],
++        "rows": [_row(r) for r in block["rows"]], **result,
++    }
++    index["recorded"] = dict(
++        [*recorded.items(), (run_id, result)][-_RECORDED_KEPT:]
++    )
++    _save_index(tasks_root, tasks_rel, index)
++    data = inventory(tasks_root, tasks_rel)
++    _write_json(
++        _dir(tasks_root, tasks_rel) / "inventory.json",
++        {**data, "rows": _update_rows(data["rows"], report, now)},
++    )
++    if auto:
++        promote_all(tasks_root, tasks_rel)
++    return result
+diff --git a/src/nightshift/repo_tasks.py b/src/nightshift/repo_tasks.py
+index 5dacc72..57ddb91 100644
+--- a/src/nightshift/repo_tasks.py
++++ b/src/nightshift/repo_tasks.py
+@@ -291,7 +291,7 @@ def _scan_inboxes(
+             rule = str(meta["schedule"]) if "schedule" in meta else None
+             error = None
+             if rule is not None:
+-                error = schedules.published_error(meta)
++                error = schedules.published_error(stem, meta)
+             elif stem in scheduled:
+                 error = (
+                     f"a schedule named {stem!r} already exists; rename this brief, "
+diff --git a/src/nightshift/schedules.py b/src/nightshift/schedules.py
+index 8f6f137..8a4d77f 100644
+--- a/src/nightshift/schedules.py
++++ b/src/nightshift/schedules.py
+@@ -40,6 +40,10 @@ from nightshift.task_files import (
+ 
+ SCHEDULES_DIR = "schedules"
+ RUN_KIND = "scheduled"
++# The Janitor's schedule (nightshift.janitor). No other schedule may have this
++# id, and it cannot be deleted or converted, which would separate it from its
++# inventory and findings.
++JANITOR_ID = "_janitor"
+ ACTIVE = "active"
+ PAUSED = "paused"
+ MIN_PERIOD = timedelta(minutes=15)
+@@ -55,6 +59,9 @@ _UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+ _SCHEDULE_KEYS = (
+     "schedule", "timezone", "status", "paused_reason", "paused_by",
+     "anchor", "last_slot", "last_task", PROVENANCE_KEY, SOURCE_DIGEST_KEY,
++    # The Janitor's settings.
++    "areas_per_run", "max_findings", "max_open", "auto_promote",
++    "finding_priority",
+ )
+ # State a task may carry that must not survive becoming a template.
+ _TASK_STATE_KEYS = (
+@@ -304,6 +311,14 @@ def _free_name(directory: Path, name: str) -> str:
+     return candidate
+ 
+ 
++def refuse_janitor(schedule_id: str) -> None:
++    if schedule_id == JANITOR_ID:
++        raise ValueError(
++            f"{JANITOR_ID} is reserved for the Janitor, which is changed on the "
++            "playlist's info page"
++        )
++
++
+ def check_supported(meta: dict[str, object]) -> None:
+     for key, label in _UNSUPPORTED.items():
+         if meta.get(key):
+@@ -387,6 +402,7 @@ def update_schedule(
+ 
+ 
+ def delete_schedule(tasks_root: Path, tasks_rel: str, schedule_id: str) -> None:
++    refuse_janitor(schedule_id)
+     _path(tasks_root, tasks_rel, schedule_id).unlink()
+ 
+ 
+@@ -396,6 +412,7 @@ def task_to_schedule(
+     rule: str, timezone: str, no_change: str, now: datetime,
+ ) -> str:
+     """Turn a queued task into a schedule and return the schedule's id."""
++    refuse_janitor(task)
+     source = tasks_root / tasks_rel / f"{task}.md"
+     meta = read_task(tasks_root, task, tasks_rel)["frontmatter_raw"]
+     check_supported({**meta, **changes})
+@@ -420,6 +437,7 @@ def schedule_to_task(
+ ) -> str:
+     """Turn a schedule into one ordinary task and return the task's name. An
+     open run becomes that task, so the work is never queued twice."""
++    refuse_janitor(schedule_id)
+     path = _path(tasks_root, tasks_rel, schedule_id)
+     directory = tasks_root / tasks_rel
+     run = open_runs(tasks_root, tasks_rel).get(schedule_id)
+@@ -476,9 +494,10 @@ def published_timing(meta: dict[str, object]) -> dict[str, str]:
+     }
+ 
+ 
+-def published_error(meta: dict[str, object]) -> str | None:
++def published_error(name: str, meta: dict[str, object]) -> str | None:
+     """Why a published brief cannot become a schedule, on one line, or None."""
+     try:
++        refuse_janitor(name)
+         check_supported(meta)
+         _timing(**published_timing(meta), now=datetime.now(UTC))
+     except ValueError as exc:
+@@ -494,6 +513,7 @@ def import_schedule(
+     it replaces the schedule called ``name``, which keeps its status and, unless
+     the timing changed, its position. A brief can pause a schedule but never
+     re-activate one: the pause may be the operator's, or a failed run's."""
++    refuse_janitor(name)
+     meta = split_frontmatter(text)[0]
+     timing = published_timing(meta)
+     paused = is_disabled(meta) or is_quarantined(meta)
+diff --git a/src/nightshift/task_files.py b/src/nightshift/task_files.py
+index f5302f0..f12c892 100644
+--- a/src/nightshift/task_files.py
++++ b/src/nightshift/task_files.py
+@@ -1015,6 +1015,10 @@ def list_queue(tasks_root: Path, tasks_rel: str = "main") -> list[dict]:
+                 str(meta.get("schedule") or "") or None
+                 if meta.get("kind") == "scheduled" else None
+             ),
++            # Set on a promoted Janitor finding: the run that found it, and
++            # whether its brief opens with a question for the operator.
++            "found_by": str(meta.get("found_by") or "") or None,
++            "needs_decision": meta.get("needs_decision") is True,
+             # Workflow badge (spec §9): the definition + engine-owned cursor.
+             "workflow": str(meta.get("workflow") or "") or None,
+             "workflow_step": str(meta.get("workflow_step") or "") or None,
+diff --git a/tests/test_janitor.py b/tests/test_janitor.py
+new file mode 100644
+index 0000000..432ec5d
+--- /dev/null
++++ b/tests/test_janitor.py
+@@ -0,0 +1,442 @@
++"""The Janitor's files: settings, inventory, findings, reports (spec §4–§9)."""
++
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from nightshift import janitor, schedules
++from nightshift.queue_config import save_sort_mode
++from nightshift.schedules import JANITOR_ID
++from nightshift.task_files import list_queue, read_task
++
++
++NOW = datetime(2026, 12, 25, 9, 0, tzinfo=UTC)
++REL = "main"
++AREA = {"kind": "area", "name": "src/billing"}
++CONCEPT = {"kind": "concept", "name": "price lookup"}
++SURVEY = {"rows": [], "survey": True, "max_findings": 3}
++
++
++@pytest.fixture
++def root(tmp_path: Path) -> Path:
++    tasks = tmp_path / "nightshift-tasks"
++    (tasks / REL).mkdir(parents=True)
++    (tasks / REL / "config.json").write_text(json.dumps({"repo": "longitude"}))
++    return tasks
++
++
++def brief(title: str = "Two price lookups", **keys: str) -> str:
++    meta = {"title": title, "locations": "a.py:1, b.py:20-30", **keys}
++    lines = "\n".join(f"{k}: {v}" for k, v in meta.items())
++    return f"---\n{lines}\n---\n\nThe evidence for {title}.\n"
++
++
++def swept(row: dict[str, str], **more: Any) -> dict[str, Any]:
++    return {**row, "reviewed": "all", "note": "Clean.", **more}
++
++
++def turn_on(root: Path, **changes: Any) -> str | None:
++    return janitor.save_settings(root, REL, changes, now=NOW, on=True, repo="longitude")
++
++
++def set_rows(root: Path, *rows: dict[str, str]) -> None:
++    janitor.edit_inventory(root, REL, rows=list(rows), removed=[])
++
++
++def record(root: Path, *briefs: str, run: str = "r1", task: str = "_janitor-1",
++           now: datetime = NOW, **report: Any) -> dict[str, Any]:
++    """Record a run that was given the next rows and reviewed all of them."""
++    rows = janitor.choose_rows(janitor.inventory(root, REL)["rows"], 1)
++    block = {"rows": rows, "survey": False, "max_findings": 10}
++    report = {"commit": "abc", "rows": [swept(r) for r in rows],
++              "findings": list(briefs), **report}
++    return janitor.record(
++        root, REL, run_id=run, task=task, block=block, now=now,
++        report=janitor.check_report(report, block),
++    )
++
++
++def names(root: Path) -> list[str]:
++    return [f["name"] for f in janitor.findings(root, REL)]
++
++
++def tasks(root: Path) -> list[str]:
++    return [t["task"] for t in list_queue(root, REL)]
++
++
++# ----- settings ------------------------------------------------------------ #
++
++
++def test_first_switch_on_makes_the_files_and_queues_a_run(root: Path) -> None:
++    run = turn_on(root)
++    assert run == "_janitor-run-20261225t0900z"
++    assert tasks(root) == [run]
++    item = schedules.read_schedule(root, REL, JANITOR_ID)
++    assert (item.active, item.rule_text, item.title) == (True, "daily at 02:00", "Janitor")
++    assert janitor.inventory(root, REL) == {"repo": "longitude", "rows": []}
++    assert janitor.read_settings(root, REL) == janitor.Settings(1, 3, 20, False, None, "")
++
++
++def test_settings_can_be_saved_before_it_is_on(root: Path) -> None:
++    janitor.save_settings(root, REL, {"areas_per_run": 2}, now=NOW)
++    assert not schedules.read_schedule(root, REL, JANITOR_ID).active
++    assert tasks(root) == []
++    assert turn_on(root) is not None
++    assert janitor.read_settings(root, REL).areas_per_run == 2
++
++
++def test_turning_it_on_again_continues_without_another_first_run(root: Path) -> None:
++    run = turn_on(root)
++    set_rows(root, AREA)
++    (root / REL / f"{run}.md").unlink()
++    assert janitor.turn_off(root, REL)
++    assert not janitor.turn_off(root, REL)
++    assert turn_on(root) is None
++    assert [r["name"] for r in janitor.inventory(root, REL)["rows"]] == [AREA["name"]]
++
++
++def test_a_new_inventory_starts_with_a_survey(root: Path) -> None:
++    run = turn_on(root)
++    set_rows(root, AREA)
++    (root / REL / f"{run}.md").unlink()
++    janitor.turn_off(root, REL)
++    later = janitor.save_settings(
++        root, REL, {}, now=NOW + timedelta(hours=1), on=True, repo="other",
++        new_inventory=True,
++    )
++    assert later is not None
++    assert janitor.inventory(root, REL) == {"repo": "other", "rows": []}
++
++
++@pytest.mark.parametrize("changes", [
++    {"areas_per_run": 0}, {"areas_per_run": 6}, {"max_findings": 11},
++    {"max_open": 101}, {"max_open": "5"}, {"finding_priority": 9}, {"model": "x"},
++])
++def test_settings_out_of_range_are_refused(root: Path, changes: dict[str, Any]) -> None:
++    with pytest.raises(ValueError):
++        janitor.save_settings(root, REL, changes, now=NOW)
++    assert not (root / REL / "schedules").exists()
++
++
++def test_a_run_brief_carries_no_janitor_settings(root: Path) -> None:
++    run = turn_on(root, areas_per_run=2, max_findings=4, max_open=9,
++                  auto_promote=True, finding_priority=1, instructions="Look at SQL.")
++    assert run is not None
++    meta = read_task(root, run, REL)["frontmatter_raw"]
++    assert meta == {"title": "Janitor", "kind": "scheduled", "schedule": JANITOR_ID}
++
++
++def test_the_id_is_reserved(root: Path) -> None:
++    turn_on(root)
++    (root / REL / "_janitor.md").write_text(brief())
++    timing = {"rule": "every 1h", "timezone": "UTC", "no_change": "success", "now": NOW}
++    for refused in (
++        lambda: schedules.delete_schedule(root, REL, JANITOR_ID),
++        lambda: schedules.schedule_to_task(root, REL, JANITOR_ID, changes={}),
++        lambda: schedules.task_to_schedule(root, REL, JANITOR_ID, changes={}, **timing),
++        lambda: schedules.import_schedule(
++            root, REL, JANITOR_ID, "---\nschedule: every 1h\n---\nx",
++            title="x", digest="", update=True, now=NOW),
++    ):
++        with pytest.raises(ValueError, match="reserved for the Janitor"):
++            refused()
++    assert "reserved" in str(
++        schedules.published_error(JANITOR_ID, {"schedule": "every 1h"}))
++
++
++# ----- inventory ----------------------------------------------------------- #
++
++
++def test_the_oldest_rows_are_chosen_and_never_swept_is_oldest() -> None:
++    rows = [
++        {**AREA, "name": "new", "last_swept": "2026-12-20T00:00:00Z"},
++        {**AREA, "name": "old", "last_swept": "2026-12-01T00:00:00Z"},
++        {**AREA, "name": "never-1", "last_swept": ""},
++        {**AREA, "name": "never-2"},
++    ]
++    chosen = janitor.choose_rows(rows, 3)
++    assert [r["name"] for r in chosen] == ["never-1", "never-2", "old"]
++
++
++def test_editing_rows_keeps_history_and_rows_added_meanwhile(root: Path) -> None:
++    turn_on(root)
++    set_rows(root, AREA, CONCEPT)
++    record(root, add=[{"kind": "area", "name": "src/new"}])
++    renamed = {"kind": "area", "name": "src/pay", "was": AREA}
++    janitor.edit_inventory(root, REL, rows=[renamed], removed=[CONCEPT])
++    rows = janitor.inventory(root, REL)["rows"]
++    assert [r["name"] for r in rows] == ["src/pay", "src/new"]
++    assert rows[0]["note"] == "Clean." and rows[0]["last_swept"]
++    with pytest.raises(ValueError, match="already in the inventory"):
++        set_rows(root, {"kind": "area", "name": "src/new/"})
++    with pytest.raises(ValueError, match="concept or area"):
++        set_rows(root, {"kind": "file", "name": "x"})
++
++
++def test_a_damaged_inventory_is_not_overwritten(root: Path) -> None:
++    turn_on(root)
++    path = root / REL / "janitor" / "inventory.json"
++    path.write_text("{ not json")
++    with pytest.raises(ValueError):
++        set_rows(root, AREA)
++    assert path.read_text() == "{ not json"
++
++
++# ----- the report ---------------------------------------------------------- #
++
++
++BLOCK = {"rows": [AREA], "survey": False, "max_findings": 1}
++
++
++@pytest.mark.parametrize(("report", "message"), [
++    (None, "returned no janitor report"),
++    ({"rows": []}, "leaves out the row src/billing"),
++    ({"rows": [swept(CONCEPT)]}, "not one of the rows"),
++    ({"rows": [swept(AREA, note=" ")]}, "has no note"),
++    ({"rows": [swept(AREA, reviewed="some")]}, "all or part"),
++    ({"rows": [swept(AREA, reviewed="part")]}, "what is left"),
++    ({"rows": [swept(AREA)], "findings": [brief(), brief()]}, "the limit is 1"),
++    ({"rows": [swept(AREA)], "findings": [brief(title="")]}, "no title"),
++    ({"rows": [swept(AREA)], "findings": ["no frontmatter"]}, "no title"),
++    ({"rows": [swept(AREA)], "findings": [brief(locations="")]}, "file:line"),
++    ({"rows": [swept(AREA)], "findings": [brief(locations="a.py")]}, "file:line"),
++    ({"rows": [swept(AREA)], "add": "x"}, "must be a list"),
++    ({"rows": [swept(AREA, note="n" * 300_000)]}, "larger than"),
++])
++def test_a_bad_report_is_refused_whole(report: object, message: str) -> None:
++    with pytest.raises(ValueError, match=message):
++        janitor.check_report(report, BLOCK)
++
++
++def test_a_survey_returns_rows_and_no_findings() -> None:
++    assert janitor.check_report({"add": [AREA]}, SURVEY).add == [AREA]
++    with pytest.raises(ValueError, match="no rows"):
++        janitor.check_report({}, SURVEY)
++    with pytest.raises(ValueError, match="no findings"):
++        janitor.check_report({"add": [AREA], "findings": [brief()]}, SURVEY)
++
++
++def test_a_retired_row_needs_no_review() -> None:
++    assert janitor.check_report({"retire": [AREA]}, BLOCK).retire == [AREA]
++
++
++def test_locations_may_be_a_yaml_list() -> None:
++    text = '---\ntitle: "T"\nlocations:\n  - `a.py:1`\n  - "b.py:2-3"\n---\nBody.'
++    (found,) = janitor.check_report(
++        {"rows": [swept(AREA)], "findings": [text]}, BLOCK).findings
++    assert (found.title, found.locations) == ("T", ["a.py:1", "b.py:2-3"])
++
++
++def test_read_report_takes_findings_in_filename_order(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match=r"no report\.json"):
++        janitor.read_report(tmp_path)
++    (tmp_path / "findings").mkdir()
++    (tmp_path / "findings" / "2-b.md").write_text("second")
++    (tmp_path / "findings" / "1-a.md").write_text("first")
++    (tmp_path / "report.json").write_text('{"rows": []}')
++    assert janitor.read_report(tmp_path) == {"rows": [], "findings": ["first", "second"]}
++    (tmp_path / "report.json").write_text("{")
++    with pytest.raises(ValueError, match=r"report\.json is not valid"):
++        janitor.read_report(tmp_path)
++
++
++# ----- recording ----------------------------------------------------------- #
++
++
++def test_recording_stamps_rows_and_files_findings(root: Path) -> None:
++    turn_on(root)
++    set_rows(root, AREA, CONCEPT)
++    assert record(root, brief("Worst"), brief("Second")) == {"findings": 2, "promoted": 0}
++    rows = janitor.inventory(root, REL)["rows"]
++    assert rows[0] == {
++        **AREA, "last_swept": "2026-12-25T09:00:00Z", "last_commit": "abc",
++        "note": "Clean.",
++    }
++    assert rows[1]["last_swept"] == ""
++    first, second = janitor.findings(root, REL)
++    assert (first["title"], second["title"]) == ("Worst", "Second")
++    assert first["locations"] == ["a.py:1", "b.py:20-30"] and first["new"]
++    assert "worst" not in tasks(root)
++    last = janitor.last_run(root, REL)
++    assert last is not None and last["rows"] == [AREA] and last["findings"] == 2
++
++
++def test_an_agent_cannot_set_other_keys(root: Path) -> None:
++    turn_on(root)
++    set_rows(root, AREA)
++    record(root, brief(priority="0", model="max", automerge="false", evergreen="true"))
++    (name,) = janitor.promote(root, REL, names(root))
++    meta = read_task(root, name, REL)["frontmatter_raw"]
++    assert "priority" not in meta and "evergreen" not in meta
++    assert meta["model"] == "auto" and meta["automerge"] is True
++
++
++def test_earlier_findings_stay_and_only_the_latest_are_new(root: Path) -> None:
++    turn_on(root)
++    set_rows(root, AREA)
++    record(root, brief("First"))
++    janitor.read_finding(root, REL, "first")
++    record(root, brief("Later"), run="r2", task="_janitor-2")
++    record(root, run="r3", task="_janitor-3")
++    assert names(root) == ["first", "later"]
++    assert not any(f["new"] for f in janitor.findings(root, REL))
++
++
++def test_a_split_row_leaves_the_rest_never_swept(root: Path) -> None:
++    turn_on(root)
++    set_rows(root, AREA, CONCEPT)
++    record(root, rows=[swept(AREA, reviewed="part", split=[
++        {"kind": "area", "name": "src/billing/tax", "reviewed": True},
++        {"kind": "area", "name": "src/billing/refunds"},
++    ])], retire=[CONCEPT])
++    rows = janitor.inventory(root, REL)["rows"]
++    assert [(r["name"], bool(r["last_swept"])) for r in rows] == [
++        ("src/billing/tax", True), ("src/billing/refunds", False),
++    ]
++
++
++def test_recording_twice_changes_nothing_even_after_promotion(root: Path) -> None:
++    turn_on(root)
++    set_rows(root, AREA)
++    record(root, brief("One"), brief("Two"))
++    janitor.promote(root, REL, ["one"])
++    janitor.remove(root, REL, ["two"], now=NOW)
++    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
++    assert record(root, brief("One"), brief("Two"))["findings"] == 2
++    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
++
++
++def test_a_recording_cut_short_leaves_no_duplicates(
++    root: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """The manager dies after the findings' files and before the index."""
++    turn_on(root)
++    set_rows(root, AREA)
++
++    def die(*_: object) -> None:
++        raise KeyboardInterrupt
++
++    with monkeypatch.context() as patch:
++        patch.setattr(janitor, "_save_index", die)
++        with pytest.raises(KeyboardInterrupt):
++            record(root, brief("One"))
++    assert janitor.inventory(root, REL)["rows"][0]["last_swept"] == ""
++    record(root, brief("One"), run="r2")
++    assert names(root) == ["one"]
++
++
++# ----- findings ------------------------------------------------------------ #
++
++
++@pytest.fixture
++def found(root: Path) -> Path:
++    """Two tasks in Up Next, and three findings."""
++    for name in ("alpha", "beta"):
++        (root / REL / f"{name}.md").write_text(f"---\ntitle: {name}\n---\n\nx\n")
++    turn_on(root)
++    (root / REL / "_janitor-run-20261225t0900z.md").unlink()
++    set_rows(root, AREA)
++    record(root, brief("One"), brief("Two", needs_decision="true"), brief("Three"))
++    return root
++
++
++def test_promoting_several_keeps_their_order(found: Path) -> None:
++    assert janitor.promote(found, REL, ["three", "one"]) == ["one", "three"]
++    assert tasks(found) == ["alpha", "beta", "one", "three"]
++    assert names(found) == ["two"]
++    meta = read_task(found, "one", REL)["frontmatter_raw"]
++    assert meta["found_by"] == "_janitor-1" and meta["locations"]
++    assert "disabled" not in meta
++
++
++def test_promoting_before_a_task(found: Path) -> None:
++    janitor.promote(found, REL, ["one", "three"], before="beta")
++    assert tasks(found) == ["alpha", "one", "three", "beta"]
++    with pytest.raises(ValueError, match="no longer in Up Next"):
++        janitor.promote(found, REL, ["two"], before="gone")
++    assert names(found) == ["two"]
++
++
++def test_promoting_into_a_playlist_sorted_by_priority(found: Path) -> None:
++    save_sort_mode(found, "priority", REL)
++    janitor.save_settings(found, REL, {"finding_priority": 0}, now=NOW)
++    janitor.promote(found, REL, ["one"])
++    assert tasks(found)[0] == "one"
++
++
++def test_a_finding_that_needs_a_decision_arrives_disabled(found: Path) -> None:
++    janitor.promote(found, REL, ["two"])
++    task = next(t for t in list_queue(found, REL) if t["task"] == "two")
++    assert task["disabled"] and task["needs_decision"]
++
++
++def test_a_name_taken_meanwhile_gets_a_number(found: Path) -> None:
++    (found / REL / "one.md").write_text("---\ntitle: Mine\n---\n")
++    assert janitor.promote(found, REL, ["one"]) == ["one-2"]
++
++
++def test_reorder_and_edit(found: Path) -> None:
++    janitor.reorder_findings(found, REL, ["three", "gone", "one"])
++    assert names(found) == ["three", "one", "two"]
++    janitor.edit_finding(found, REL, "one", title="Better", body="New text.")
++    brief_now = janitor.read_finding(found, REL, "one")
++    assert (brief_now["title"], brief_now["body"]) == ("Better", "New text.")
++    assert brief_now["frontmatter_raw"]["found_by"] == "_janitor-1"
++    with pytest.raises(FileNotFoundError):
++        janitor.read_finding(found, REL, "../../alpha")
++
++
++def test_removed_findings_are_remembered_until_forgotten(found: Path) -> None:
++    assert janitor.remove(found, REL, ["one", "gone"], now=NOW) == ["one"]
++    filed = janitor.filed_work(found, "longitude")
++    assert {"state": "removed", "title": "One",
++            "locations": ["a.py:1", "b.py:20-30"]} in filed
++    janitor.forget_removed(found, REL)
++    assert janitor.removed_count(found, REL) == 0
++    assert names(found) == ["two", "three"]
++
++
++def test_auto_promote_leaves_nothing_waiting(found: Path) -> None:
++    janitor.save_settings(found, REL, {"auto_promote": True}, now=NOW)
++    assert names(found) == []
++    assert record(found, brief("Four", needs_decision="true"), run="r2") == {
++        "findings": 1, "promoted": 1,
++    }
++    assert names(found) == []
++    disabled = {t["task"] for t in list_queue(found, REL) if t["disabled"]}
++    assert disabled == {"two", "four"}
++
++
++def test_filed_work_covers_every_playlist_on_the_repo(found: Path) -> None:
++    for name, repo in (("night", "longitude"), ("site", "website")):
++        (found / name).mkdir()
++        (found / name / "config.json").write_text(json.dumps({"repo": repo}))
++        (found / name / f"{name}-task.md").write_text(f"---\ntitle: {name}\n---\n")
++    (found / "site" / "moved.md").write_text("---\ntitle: moved\nrepo: longitude\n---\n")
++    filed = {(f["state"], f["title"]) for f in janitor.filed_work(found, "longitude")}
++    assert filed == {
++        ("queued", "alpha"), ("queued", "beta"), ("queued", "night"),
++        ("queued", "moved"), ("found", "One"), ("found", "Two"), ("found", "Three"),
++    }
++
++
++# ----- the limit on open work ----------------------------------------------- #
++
++
++def test_at_the_limit_no_run_is_created_and_the_position_stays(found: Path) -> None:
++    janitor.save_settings(found, REL, {"max_open": 3}, now=NOW, schedule="every 1h",
++                          timezone="UTC")
++    janitor.promote(found, REL, ["two"])  # disabled, and still counted
++    due = NOW + timedelta(hours=2)
++    assert janitor.limit_reason(found, REL) == (
++        "Waiting: 3 open (2 in FINDINGS, 1 in Up Next)")
++    assert janitor.fire(found, REL, JANITOR_ID, due) is None
++    with pytest.raises(ValueError, match="Waiting: 3 open"):
++        janitor.run_now(found, REL, due)
++    janitor.remove(found, REL, ["one"], now=due)
++    assert janitor.fire(found, REL, JANITOR_ID, due) == "_janitor-20261225t1100z"
+diff --git a/tests/test_schedule_import.py b/tests/test_schedule_import.py
+index 2acf60c..302fdc5 100644
+--- a/tests/test_schedule_import.py
++++ b/tests/test_schedule_import.py
+@@ -228,7 +228,7 @@ def test_a_leftover_schedule_line_does_not_stop_repeat(tmp_path: Path) -> None:
+ def test_the_authors_guide_shows_only_what_the_importer_accepts() -> None:
+     guide = (Path(__file__).parents[1] / "docs/specs/adding-tasks.md").read_text()
+     examples = [split_frontmatter(e.split("```")[0])[0] for e in guide.split("```markdown\n")[1:]]
+-    assert [schedules.published_error(m) for m in examples if "schedule" in m] == [None]
++    assert [schedules.published_error("example", m) for m in examples if "schedule" in m] == [None]
+     table = guide.split("### The rule")[1].split("Times are")[0]
+     forms = [line.split("`")[1] for line in table.splitlines() if line.startswith("| `")]
+     assert len(forms) == 4
