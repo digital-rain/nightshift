@@ -29,6 +29,11 @@ has already begun — its brief is not rewritten under a running attempt, so the
 publish is refused: the source stays in the repo with ``disabled: true`` set
 (:func:`disable_inbox_sources`) rather than being drained.
 
+**Schedules.** A brief with a ``schedule:`` key becomes a schedule
+(:mod:`nightshift.schedules`) rather than a task, and re-publishing it updates
+that schedule. One that cannot be imported stays published with the reason in
+``import_error`` (:func:`note_inbox_errors`), never run once as a plain task.
+
 This module is shared-core: read-only scan/select/copy plus the lock-held
 removal orchestration; the HTTP surface lives in
 :mod:`nightshift.manager.api_repo_tasks`.
@@ -37,10 +42,13 @@ removal orchestration; the HTTP surface lives in
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
+from nightshift import schedules
+from nightshift.auto_import import source_digest
 from nightshift.git import GitRunner
 from nightshift.git.landing import (
     RepoContext,
@@ -59,7 +67,7 @@ from nightshift.spawn_daily import (
     split_frontmatter,
     task_priority,
 )
-from nightshift.task_files import resolve_title, set_frontmatter_text
+from nightshift.task_files import delete_task, resolve_title, set_frontmatter_text
 
 
 # The inbox directories external tooling publishes briefs into, relative to a
@@ -67,6 +75,9 @@ from nightshift.task_files import resolve_title, set_frontmatter_text
 # :func:`_inboxes`.
 REPO_TASKS_DIR = ".tasks"
 DOCS_TASKS_DIR = "docs/tasks"
+
+# Written into a published brief that cannot be imported, for its author.
+IMPORT_ERROR_KEY = "import_error"
 
 
 @dataclass(frozen=True)
@@ -109,6 +120,20 @@ class RepoTask:
     # not imported, and left in the repo disabled rather than deleted, so the
     # publisher sees their update was not taken.
     started: bool = False
+    # The rule, when the brief publishes a schedule (``""`` for an empty one).
+    schedule: str | None = None
+    # Importing this schedule also removes the unstarted task of its name.
+    converts: bool = False
+    # Why the brief cannot be imported, and whether its source already says so.
+    error: str | None = None
+    error_noted: bool = False
+    # Digest of ``text``: a schedule remembers which publish it came from.
+    digest: str = ""
+
+    @property
+    def refused(self) -> bool:
+        """Left in the repo rather than imported."""
+        return self.started or self.error is not None
 
 
 def _inboxes(queue_name: str) -> list[_Inbox]:
@@ -247,6 +272,7 @@ def _scan_inboxes(
     briefs = list(dest_dir.glob("*.md")) if dest_dir.is_dir() else []
     existing = {p.read_text(errors="replace") for p in briefs}
     queued = {p.stem for p in briefs}
+    scheduled = schedules.imported_digests(tasks_root, dest_rel)
     begun = set(started)
 
     out: list[RepoTask] = []
@@ -258,10 +284,27 @@ def _scan_inboxes(
                 continue
             meta, text = parsed
             stem = name[: -len(".md")]
+            noted = meta.get(IMPORT_ERROR_KEY)
+            if noted is not None:
+                text = set_frontmatter_text(text, {IMPORT_ERROR_KEY: None})
+            digest = source_digest(text)
+            rule = str(meta["schedule"]) if "schedule" in meta else None
+            error = None
+            if rule is not None:
+                error = schedules.published_error(meta)
+            elif stem in scheduled:
+                error = (
+                    f"a schedule named {stem!r} already exists; rename this brief, "
+                    "or add a schedule line to update it"
+                )
             # Exact-text dedupe first: that brief *is* the queued task, so it
             # is neither an update to make nor one to refuse.
-            duplicate = text in existing
-            collides = not duplicate and stem in queued
+            # A schedule is rewritten on import, so it is matched by digest.
+            updates_schedule = rule is not None and stem in scheduled
+            duplicate = error is None and (
+                scheduled.get(stem) == digest if rule is not None else text in existing
+            )
+            collides = not (duplicate or error or updates_schedule) and stem in queued
             out.append(RepoTask(
                 name=stem,
                 title=resolve_title(stem, meta),
@@ -271,8 +314,16 @@ def _scan_inboxes(
                 quarantined=is_quarantined(meta),
                 duplicate=duplicate,
                 text=text,
-                replaces=collides and stem not in begun,
+                replaces=(
+                    (collides and stem not in begun)
+                    or (updates_schedule and not duplicate and error is None)
+                ),
                 started=collides and stem in begun,
+                schedule=rule,
+                converts=rule is not None and collides and stem not in begun,
+                error=error,
+                error_noted=error is not None and noted == error,
+                digest=digest,
             ))
     return out
 
@@ -346,15 +397,18 @@ def select_repo_tasks(
 
 
 def copy_repo_tasks(
-    tasks_root: Path, dest_rel: str, entries: list[RepoTask]
+    tasks_root: Path, dest_rel: str, entries: list[RepoTask],
+    *, now: datetime | None = None,
 ) -> list[dict]:
     """Copy the importable scanned briefs into the destination queue dir.
 
-    Three outcomes per entry, decided by the scan:
+    The outcomes per entry, decided by the scan:
 
-    * ``duplicate`` or ``started`` — not written at all. A duplicate is
-      already here; a started collision is a task this import may not rewrite
-      (:func:`remove_repo_tasks_locked` disables its source instead).
+    * ``duplicate`` or ``refused`` — not written at all. A duplicate is
+      already here; a refused one stays in the repo, marked with the reason by
+      :func:`remove_repo_tasks_locked`.
+    * ``schedule`` — written as a schedule, updating the one of its name and
+      removing an unstarted task of its name.
     * ``replaces`` — **overwritten in place**: same file, same position in the
       execution order, new content. Re-publishing a brief is how a publisher
       corrects work Nightshift has not started yet.
@@ -364,19 +418,36 @@ def copy_repo_tasks(
     published under two inbox roots) still gets the ``-2`` suffix: those are
     distinct briefs, so neither may overwrite the other.
 
-    Returns ``{task, title, replaced}`` per brief written. This is the durable
-    half of an import — the caller commits the content store, and only then
-    removes the sources from the repo.
+    Returns ``{kind, task, title, replaced, converted}`` per brief written
+    (``task`` is the id when ``kind`` is ``schedule``). This is the durable
+    half of an import — the caller commits the content store in the same
+    tasks-repo job, and only then removes the sources from the repo.
     """
     dest_dir = tasks_root / dest_rel
     dest_dir.mkdir(parents=True, exist_ok=True)
     imported: list[dict] = []
     written: set[str] = set()
+    written_schedules: set[str] = set()
     appended: list[str] = []
     for entry in entries:
-        if entry.duplicate or entry.started:
+        if entry.duplicate or entry.refused:
             continue
         name = entry.name
+        if entry.schedule is not None:
+            name = schedules.import_schedule(
+                tasks_root, dest_rel, name, entry.text,
+                title=entry.title, digest=entry.digest,
+                update=name not in written_schedules, now=now or datetime.now(UTC),
+            )
+            written_schedules.add(name)
+            converted = entry.converts and (dest_dir / f"{entry.name}.md").is_file()
+            if converted:
+                delete_task(tasks_root, entry.name, dest_rel)
+            imported.append({
+                "kind": "schedule", "task": name, "title": entry.title,
+                "replaced": entry.replaces, "converted": converted,
+            })
+            continue
         # Re-check the file rather than trusting the scan: between scan and
         # copy the brief may have landed and left the queue, in which case
         # this is a fresh task that still needs its order entry.
@@ -393,7 +464,10 @@ def copy_repo_tasks(
             appended.append(name)
         (dest_dir / f"{name}.md").write_text(entry.text)
         written.add(name)
-        imported.append({"task": name, "title": entry.title, "replaced": replaced})
+        imported.append({
+            "kind": "task", "task": name, "title": entry.title,
+            "replaced": replaced, "converted": False,
+        })
     if appended:
         save_order(
             tasks_root, [*load_order(tasks_root, dest_rel), *appended], dest_rel
@@ -502,6 +576,29 @@ def disable_inbox_sources(
     return rewrite
 
 
+def note_inbox_errors(
+    repo_root: Path, errors: Mapping[str, str]
+) -> Callable[[str, Sequence[str]], dict[str, str]]:
+    """The other refusal edit: a brief that cannot be imported, with the reason
+    set as ``import_error``. It is not also disabled, so that correcting the
+    brief is enough; the importer drops the key. Idempotent like
+    :func:`disable_inbox_sources`."""
+
+    def rewrite(base: str, deleted: Sequence[str]) -> dict[str, str]:
+        git = GitRunner(repo_root)
+        edits: dict[str, str] = {}
+        for path in sorted(set(errors) - set(deleted)):
+            raw = git.run("cat-file", "blob", f"{base}:{path}")
+            if not raw.ok:
+                continue
+            noted = set_frontmatter_text(raw.stdout, {IMPORT_ERROR_KEY: errors[path]})
+            if noted != raw.stdout:
+                edits[path] = noted
+        return edits
+
+    return rewrite
+
+
 def _compose_rewrites(
     *rewrites: Callable[[str, Sequence[str]], dict[str, str]],
 ) -> Callable[[str, Sequence[str]], dict[str, str]]:
@@ -524,6 +621,7 @@ def remove_repo_tasks_locked(
     message: str,
     *,
     disable: Sequence[str] = (),
+    errors: Mapping[str, str] | None = None,
     remote: str = "origin",
 ) -> dict:
     """Remove drained inbox files from the repo's canonical ``main`` — one
@@ -542,7 +640,8 @@ def remove_repo_tasks_locked(
     in the inbox's ``config.json`` order (:func:`prune_inbox_orders`), so a
     drained inbox is left consistent rather than listing briefs that no longer
     exist. ``disable`` names the sources the import *refused* — held in place
-    instead of drained (:func:`disable_inbox_sources`), in the same commit.
+    instead of drained (:func:`disable_inbox_sources`), in the same commit. ``errors``
+    maps the sources that cannot be imported to the reason to write in them.
     A pass with nothing to delete and nothing to hold makes no commit at all.
     """
     repo_root = workspace / repo
@@ -556,6 +655,7 @@ def remove_repo_tasks_locked(
             rewrite=_compose_rewrites(
                 prune_inbox_orders(repo_root, sources),
                 disable_inbox_sources(repo_root, disable),
+                note_inbox_errors(repo_root, errors or {}),
             ),
         ),
         mode=LandingMode.NONE,

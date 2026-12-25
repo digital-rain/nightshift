@@ -18,9 +18,9 @@ const appPath = resolve(here, "../../src/nightshift/assets/ui/app.js");
 const src = readFileSync(appPath, "utf8");
 
 // Pull the picker block out of the shipped file so we test real code: from
-// openRepoImport() through the end of runRepoImport(), which is the last `}`
+// its REPO_INBOXES constant through the end of runRepoImport(), which is the last `}`
 // before the Add-to-playlist section that follows.
-const START = "async function openRepoImport() {";
+const START = "const REPO_INBOXES = ";
 const startIdx = src.indexOf(START);
 const nextIdx = src.indexOf("// ----- Add to another playlist", startIdx);
 assert.ok(startIdx !== -1 && nextIdx !== -1, "picker sentinels not found in app.js");
@@ -124,6 +124,19 @@ async function test(name, fn) {
   passed++;
   console.log(`ok - ${name}`);
 }
+
+// 0) A brief that can't be imported says why and is not ticked by default.
+await test("an invalid schedule shows its reason and starts unticked", async () => {
+  const p = loadPicker({ preview: { ...PREVIEW, count: 2, tasks: [
+    { task: "a", title: "A", source: ".tasks/a.md", schedule: "every 1d", error: null },
+    { task: "b", title: "B", source: ".tasks/b.md", schedule: "hourly", error: "not a schedule" },
+  ] } });
+  await p.openRepoImport();
+  assert.deepEqual(p.repoImportChecks().map((c) => c.checked), [true, false]);
+  const texts = p.els["repoimport-list"].children.map((li) => li.children.map((c) => c.textContent));
+  assert.deepEqual(texts[0].slice(1), ["A", "schedule"]);
+  assert.deepEqual(texts[1].slice(1), ["B", "schedule", "can't import: not a schedule"]);
+});
 
 // 1) Everything starts ticked — draining the whole inbox is the common case.
 await test("opens with every brief ticked and the count on the button", async () => {
@@ -254,7 +267,7 @@ await test("a drained inbox shows the empty state and hides the picker", async (
   assert.equal(p.els["repoimport-empty"].hidden, false);
   assert.equal(
     p.els["repoimport-empty"].textContent,
-    "No importable tasks in longitude/.tasks.",
+    "No importable tasks in longitude (.tasks/ or docs/tasks/).",
   );
   assert.equal(p.els["repoimport-all"].hidden, true);
   assert.equal(p.els["repoimport-go"].hidden, true);

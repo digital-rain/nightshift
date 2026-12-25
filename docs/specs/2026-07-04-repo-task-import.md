@@ -100,6 +100,22 @@ can rename it, wait for the task to finish, or clear the flag themselves.
 The edit is idempotent — an already-disabled source produces no edit, so a
 re-scan that refuses the same brief again makes no commit at all.
 
+### Schedules
+
+A brief with a `schedule:` key becomes a schedule (`2026-12-24-scheduled-tasks-spec.md`), under both the manual and the automatic import.
+The author's guide is `adding-tasks.md`.
+
+- **Never a one-off by mistake.** The key alone decides, even when its value is empty or wrong. Running such a brief once is what its author did not ask for.
+- **Re-publishing updates** the schedule of that name: the text and settings are replaced, and the position moves only if the rule or timezone changed.
+- **A brief can pause a schedule but not re-activate it.** The pause may be the operator's or a failed run's, and published briefs often carry `disabled: false` as boilerplate.
+- **Replays** are recognised by `imported_digest`, which the schedule keeps. The source is drained and the schedule is left as it is.
+- **An unstarted task of that name is replaced.** One that has begun refuses the brief, as below.
+- **An ordinary brief named after a schedule is not imported.** It would otherwise run at once beside it.
+
+A brief that cannot be imported stays published with the reason in `import_error`, written in the removal commit.
+It is not also disabled, so correcting it is enough; the key is dropped on import.
+The rest of the batch is unaffected.
+
 ## Import flow (order of operations = never lose a task)
 
 `POST /api/queue/repo-tasks/import?queue=X`, all manager-side, one import at

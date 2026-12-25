@@ -266,6 +266,8 @@ Save looks at *Repeat* and creates, updates or converts as needed:
 | Schedule | Set | The schedule is updated |
 | Schedule | Never | The schedule becomes a task |
 
+**From a repo.** A brief published in a repo's `.tasks/` inbox with a `schedule` line is imported as a schedule; see `adding-tasks.md`.
+
 **Task to schedule.** The task leaves Up Next and becomes the template, with every other edit in the form applied.
 Its first run is at the next slot; *Run now* covers wanting one immediately.
 Any failed state, hold or retry counter is cleared, because the operator is choosing to start afresh.

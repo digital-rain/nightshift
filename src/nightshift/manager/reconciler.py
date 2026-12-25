@@ -869,6 +869,7 @@ class Reconciler:
                 e for e in entries
                 if not e.quarantined
                 and not (e.started and e.disabled)
+                and not e.error_noted
                 and not is_replay(pending, f"{repo}/{e.source}", e.text)
             ]
             if fresh:
@@ -891,6 +892,7 @@ class Reconciler:
         A brief naming a task that has already begun is *refused*: not copied,
         and its source held where it was published (``disabled: true``) rather
         than drained, so the publisher can see their update was not taken.
+        One that cannot be imported at all stays too, with the reason in it.
         """
         label = queue_label(queue)
         tasks_rel = playlists_mod.tasks_rel(queue)
@@ -907,21 +909,34 @@ class Reconciler:
             ))
             for entry in entries
         ]
-        imported = await asyncio.to_thread(
-            copy_repo_tasks, self._tasks_root, tasks_rel, rewritten
+        now = self.clock()
+
+        # One tasks-repo job, so a schedule firing cannot interleave.
+        def copy() -> list[dict]:
+            written = copy_repo_tasks(self._tasks_root, tasks_rel, rewritten, now=now)
+            if written:
+                commit_tasks(
+                    self._tasks_root,
+                    "nightshift: auto-import "
+                    f"{', '.join(t['task'] for t in written)} from {repo}/{host}",
+                )
+            return written
+
+        imported = await asyncio.wrap_future(
+            self._executors.submit(self._tasks_repo, copy)
         )
         stems: dict[str, str | None] = dict.fromkeys(e.source for e in entries)
         stems.update(zip(
-            (e.source for e in rewritten if not (e.duplicate or e.started)),
+            (e.source for e in rewritten if not (e.duplicate or e.refused)),
             (t["task"] for t in imported),
             strict=True,
         ))
-        if imported:
-            await self._commit_store(
-                "nightshift: auto-import "
-                f"{', '.join(t['task'] for t in imported)} from {repo}/{host}"
-            )
-        drained = [e.source for e in entries if not e.started]
+        for item in imported:
+            if item["converted"]:
+                await self._store().clear_task_state(
+                    queue, item["task"], reset_progress=True
+                )
+        drained = [e.source for e in entries if not e.refused]
         refused = [e.source for e in entries if e.started]
         removal = await asyncio.wrap_future(self._executors.submit(repo, partial(
             remove_repo_tasks_locked,
@@ -930,6 +945,7 @@ class Reconciler:
             drained,
             f"nightshift: auto-import {len(drained)} brief(s) into queue {label}",
             disable=refused,
+            errors={e.source: e.error for e in entries if e.error},
         )))
         if removal["warning"]:
             _log.warning("reconciler: auto-import: %s", removal["warning"])
@@ -948,7 +964,8 @@ class Reconciler:
                     # An update to a task that had already begun: refused and
                     # held at the source, so the event says so rather than
                     # reading as one more import that produced no task.
-                    "refused": entry.started,
+                    "refused": entry.refused,
+                    "error": entry.error,
                     "replaced": entry.replaces,
                 },
             )

@@ -357,6 +357,7 @@ Per-task overrides in a brief's YAML frontmatter (`<tasks_repo>/<queue>/<NN>.<na
 | `autosplit` | bool | `false` | Accumulation task that periodically splits into subtasks. |
 | `evergreen` | bool | `false` | Reset from template on completion instead of being consumed. |
 | `disabled` | bool | `false` | Skip this task (never dispatched). |
+| `schedule`, `timezone`, `no_change` | string | none | In a brief published to a repo's inbox: import it as a schedule. See [`adding-tasks.md`](../specs/adding-tasks.md). |
 | `docs` | list | none | Repo paths (or `{path, range?, as?, steps?}` objects) delivered to the worker by reference. Pinned to their blob sha on first dispatch (see `docs_pin`). |
 | `attachments` | list | none | Task-local filenames under `<task>.docs/` in the tasks repo (bytes committed alongside the brief); delivered by reference to the worker. |
 | `docs_pin` | JSON object | (engine-owned) | Written by the engine on first dispatch — a `{key: {sha, media, bytes}}` map that locks each `docs:` path and `attach:<name>` to a specific blob so later runs materialize identical bytes even if the source drifts. Never hand-edited; the operator uses the detail pane's **Re-pin** button. |

@@ -150,6 +150,8 @@ Keys outside that set — a published `disabled` hold included — pass through 
 They are inert to dispatch, and dropping them would lose author intent for
 fields Nightshift may learn later.
 
+The exception is `schedule`: a brief carrying it becomes a schedule, not a task (see *Schedules* in `2026-07-04-repo-task-import.md`).
+
 ## Consequences
 
 An imported brief is an ordinary task from the moment it is written: same

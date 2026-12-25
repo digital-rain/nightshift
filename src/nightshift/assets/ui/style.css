@@ -395,6 +395,10 @@ button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px
   user-select: none;
 }
 .repoimport-check { flex: none; margin: 0; cursor: pointer; accent-color: var(--accent); }
+/* `.modal-card input` sizes text fields; a tick box keeps its own width. */
+.modal-card input[type="checkbox"] { width: auto; margin: 0; padding: 0; }
+.repoimport-error { flex-basis: 100%; padding-left: 23px; color: var(--warn); font-size: 12px; }
+.addfrom-task:has(.repoimport-error) { flex-wrap: wrap; }
 .repoimport-all input { margin: 0; cursor: pointer; accent-color: var(--accent); }
 
 /* ---- Now screen ---- */

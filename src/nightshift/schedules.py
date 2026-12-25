@@ -19,6 +19,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from nightshift.auto_import import PROVENANCE_KEY, SOURCE_DIGEST_KEY
 from nightshift.queue_config import load_order, save_order
 from nightshift.spawn_daily import (
     is_completed,
@@ -53,7 +54,7 @@ _UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
 # Keys that belong to the schedule and are never copied to a run.
 _SCHEDULE_KEYS = (
     "schedule", "timezone", "status", "paused_reason", "paused_by",
-    "anchor", "last_slot", "last_task",
+    "anchor", "last_slot", "last_task", PROVENANCE_KEY, SOURCE_DIGEST_KEY,
 )
 # State a task may carry that must not survive becoming a template.
 _TASK_STATE_KEYS = (
@@ -325,6 +326,14 @@ def _timing(rule: str, timezone: str, no_change: str, now: datetime) -> dict:
     }
 
 
+def _same_timing(current: Schedule, rule: str, timezone: str) -> bool:
+    """Compares rules, not their text: the form writes "every 1w" as "every 7d"."""
+    return (
+        not current.error and timezone == current.timezone
+        and parse_rule(rule) == parse_rule(current.rule_text)
+    )
+
+
 def _status(paused: bool) -> dict[str, object | None]:
     return {
         "status": PAUSED if paused else ACTIVE,
@@ -369,11 +378,7 @@ def update_schedule(
     check_supported(changes)
     edits = {k: v for k, v in changes.items() if k not in _TASK_STATE_KEYS}
     timing = _timing(rule, timezone, no_change, now)
-    # Compare rules, not their text: the form writes "every 1w" as "every 7d".
-    if (
-        not current.error and timezone == current.timezone
-        and parse_rule(rule) == parse_rule(current.rule_text)
-    ):
+    if _same_timing(current, rule, timezone):
         timing = {"no_change": timing["no_change"]}
     edits |= timing
     if "disabled" in changes and bool(changes["disabled"]) == current.active:
@@ -394,7 +399,7 @@ def task_to_schedule(
     source = tasks_root / tasks_rel / f"{task}.md"
     meta = read_task(tasks_root, task, tasks_rel)["frontmatter_raw"]
     check_supported({**meta, **changes})
-    if meta.get("schedule"):
+    if meta.get("kind") == RUN_KIND:
         raise ValueError("this task was created by a schedule")
     paused = bool(changes.get("disabled", meta.get("disabled")))
     edits = {k: v for k, v in changes.items() if k not in _TASK_STATE_KEYS}
@@ -437,6 +442,94 @@ def schedule_to_task(
     save_order(tasks_root, [*load_order(tasks_root, tasks_rel), name], tasks_rel)
     path.unlink()
     return name
+
+
+# --------------------------------------------------------------------------- #
+# Briefs published in a repo (nightshift.repo_tasks)
+# --------------------------------------------------------------------------- #
+
+
+def published_timing(meta: dict[str, object]) -> dict[str, str]:
+    """The timing a published brief asks for, or ``ValueError`` with a message
+    for its author. Frontmatter is not YAML, but authors quote as if it were."""
+
+    def text(key: str) -> str:
+        value = str(meta.get(key, "")).strip()
+        quoted = len(value) > 1 and value[0] == value[-1] and value[0] in "\"'"
+        return value[1:-1].strip() if quoted else value
+
+    try:
+        rule = parse_rule(text("schedule"))
+    except ValueError as exc:
+        raise ValueError(
+            f"{exc}; use for example: every 6h | daily at 17:00 | "
+            "mon,wed,fri at 09:00 | monthly on 3 at 14:00"
+        ) from exc
+    timezone = text("timezone")
+    if not timezone:
+        if rule.every is None:
+            raise ValueError("timezone is required with a time of day, for example UTC")
+        timezone = "UTC"
+    return {
+        "rule": text("schedule"), "timezone": timezone,
+        "no_change": text("no_change") or "success",
+    }
+
+
+def published_error(meta: dict[str, object]) -> str | None:
+    """Why a published brief cannot become a schedule, on one line, or None."""
+    try:
+        check_supported(meta)
+        _timing(**published_timing(meta), now=datetime.now(UTC))
+    except ValueError as exc:
+        return " ".join(str(exc).split())
+    return None
+
+
+def import_schedule(
+    tasks_root: Path, tasks_rel: str, name: str, text: str, *,
+    title: str, digest: str, update: bool, now: datetime,
+) -> str:
+    """Write a published brief as a schedule and return its id. With ``update``
+    it replaces the schedule called ``name``, which keeps its status and, unless
+    the timing changed, its position. A brief can pause a schedule but never
+    re-activate one: the pause may be the operator's, or a failed run's."""
+    meta = split_frontmatter(text)[0]
+    timing = published_timing(meta)
+    paused = is_disabled(meta) or is_quarantined(meta)
+    changes: dict[str, object | None] = dict.fromkeys(
+        k for k in (*_SCHEDULE_KEYS, *_TASK_STATE_KEYS) if k != PROVENANCE_KEY
+    )
+    changes |= _timing(**timing, now=now) | _status(paused)
+    changes |= {"title": title, SOURCE_DIGEST_KEY: digest}
+    directory = _dir(tasks_root, tasks_rel)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.md"
+    if update and path.is_file():
+        current = _load(path)
+        kept = ["last_task"]
+        if not paused:
+            kept += ["status", "paused_reason", "paused_by"]
+        if _same_timing(current, timing["rule"], timing["timezone"]):
+            kept += ["anchor", "last_slot"]
+        before = split_frontmatter(path.read_text(errors="replace"))[0]
+        changes |= {key: before.get(key) for key in kept}
+    else:
+        path = directory / f"{_free_name(directory, name)}.md"
+    path.write_text(set_frontmatter_text(text, changes))
+    return path.stem
+
+
+def imported_digests(tasks_root: Path, tasks_rel: str) -> dict[str, str]:
+    """Every schedule in the queue, with the digest of the brief it was
+    imported from (``""`` for one made in the UI)."""
+    return {
+        p.stem: str(
+            split_frontmatter(p.read_text(errors="replace"))[0].get(SOURCE_DIGEST_KEY)
+            or ""
+        )
+        for p in _dir(tasks_root, tasks_rel).glob("*.md")
+    }
 
 
 # --------------------------------------------------------------------------- #

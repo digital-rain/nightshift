@@ -4,15 +4,14 @@ The queue-page affordance that drains a target repo's publishing inboxes
 (``.tasks/`` and ``docs/tasks/``) into the queue bound to that repo (see
 ``docs/spec/2026-07-04-repo-task-import.md``). Endpoints are registered onto
 the shared FastAPI app by :func:`register_repo_tasks_api`; the shared wiring
-(queue resolution, repo binding, content-store committer, event emitter, git
-executor pool) is injected by ``register_operator_api`` — the same split
+(queue resolution, repo binding, event emitter, git executor pool) is injected by ``register_operator_api`` — the same split
 pattern as ``manager/api_playlists.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -23,6 +22,7 @@ from pydantic import BaseModel
 from nightshift import playlists as playlists_mod
 from nightshift import repos
 from nightshift.git.executor import ExecutorPool
+from nightshift.git.store import commit_tasks
 from nightshift.manager.scheduler import queue_label
 from nightshift.manager.store import NightshiftStore
 from nightshift.manager.wire import EmitFn
@@ -52,7 +52,7 @@ def register_repo_tasks_api(
     _resolve_queue: Callable[[str | None], str | None],
     _queue_exists: Callable[[str | None], bool],
     _queue_repo: Callable[[str | None], str | None],
-    _commit: Callable[[str], Awaitable[None]],
+    tasks_repo: str,
     _emit: EmitFn,
     _executors: ExecutorPool,
     _store: Callable[[], NightshiftStore],
@@ -90,6 +90,8 @@ def register_repo_tasks_api(
             "duplicate": e.duplicate,
             "replaces": e.replaces,
             "started": e.started,
+            "schedule": e.schedule,
+            "error": e.error,
         }
 
     @app.get("/api/queue/repo-tasks")
@@ -140,23 +142,36 @@ def register_repo_tasks_api(
                     "imported": [],
                     "deduped": [],
                     "refused": [],
+                    "invalid": [],
                     "removed": False,
                     "warning": None,
                     "missing": missing,
                 })
             # 1. Copy into the content store and commit — the briefs are
             #    durable from here; the removal below is cleanup.
-            imported = copy_repo_tasks(
-                tasks_root, playlists_mod.tasks_rel(target), entries
-            )
-            if imported:
-                await _commit(
-                    f"nightshift: import {len(imported)} task(s) from {repo}"
+            #    One tasks-repo job, so a schedule firing cannot interleave.
+            def copy() -> list[dict]:
+                written = copy_repo_tasks(
+                    tasks_root, playlists_mod.tasks_rel(target), entries
                 )
+                if written:
+                    commit_tasks(
+                        tasks_root,
+                        f"nightshift: import {len(written)} task(s) from {repo}",
+                    )
+                return written
+
+            imported = await asyncio.wrap_future(_executors.submit(tasks_repo, copy))
+            for item in imported:
+                if item["converted"]:
+                    await _store().clear_task_state(
+                        target, item["task"], reset_progress=True
+                    )
             # 2. Remove the drained sources from the repo's main as a
             #    repo-executor job (serialized with lands/syncs on that repo).
-            #    A refused brief is held at the source instead of removed.
-            drained = [e.source for e in entries if not e.started]
+            #    A refused brief is held at the source instead of removed, and
+            #    one that cannot be imported is marked there with the reason.
+            drained = [e.source for e in entries if not e.refused]
             refused = [e for e in entries if e.started]
             removal = await asyncio.wrap_future(_executors.submit(repo, partial(
                 remove_repo_tasks_locked,
@@ -165,6 +180,7 @@ def register_repo_tasks_api(
                 drained,
                 f"nightshift: import {len(drained)} task(s) into queue {label}",
                 disable=[e.source for e in refused],
+                errors={e.source: e.error for e in entries if e.error},
             )))
         await _emit(
             "queue_changed",
@@ -175,6 +191,7 @@ def register_repo_tasks_api(
             "imported": imported,
             "deduped": [e.name for e in entries if e.duplicate],
             "refused": [e.name for e in refused],
+            "invalid": [{"task": e.name, "error": e.error} for e in entries if e.error],
             "removed": removal["removed"],
             "warning": removal["warning"],
             "missing": missing,

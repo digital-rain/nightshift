@@ -6610,7 +6610,7 @@ function repoImportRow(t) {
   // operator de-selects the exceptions rather than picking one by one. A
   // publisher-quarantined brief is the standing exception — importing it
   // overrides the publisher's hold, so that is an opt-in tick, not a default.
-  check.checked = !t.quarantined;
+  check.checked = !t.quarantined && !t.error;
   // `source` (the repo-relative path), not the task stem, is a brief's identity
   // in the inbox: the same stem can be published both flat and under the
   // queue's subdir, and those are two distinct briefs.
@@ -6620,7 +6620,20 @@ function repoImportRow(t) {
   title.textContent = t.title || t.task;
   title.title = t.source;
   li.append(check, title);
-  if (t.duplicate) {
+  if (t.schedule != null) {
+    const tag = document.createElement("span");
+    tag.className = "addfrom-tag";
+    tag.textContent = "schedule";
+    tag.title = `Becomes a schedule: ${t.schedule}`;
+    li.append(tag);
+  }
+  if (t.error) {
+    const tag = document.createElement("span");
+    tag.className = "repoimport-error";
+    tag.textContent = `can't import: ${t.error}`;
+    tag.title = "Importing leaves this brief in the repository, with this reason written in it.";
+    li.append(tag);
+  } else if (t.duplicate) {
     const tag = document.createElement("span");
     tag.className = "addfrom-tag";
     tag.textContent = "in queue";
@@ -6639,8 +6652,10 @@ function repoImportRow(t) {
     tag.className = "addfrom-tag";
     tag.textContent = "updates";
     tag.title =
-      "A task of this name is queued and hasn't started — importing replaces " +
-      "its brief, keeping its place in the queue.";
+      t.schedule != null
+        ? "Replaces the schedule or unstarted task of this name."
+        : "A task of this name is queued and hasn't started — importing replaces " +
+          "its brief, keeping its place in the queue.";
     li.append(tag);
   } else if (t.quarantined) {
     const tag = document.createElement("span");
@@ -6732,6 +6747,11 @@ async function runRepoImport() {
     msg += ` ${r} task${r === 1 ? " was" : "s were"} already running — ` +
       `${r === 1 ? "that brief was" : "those briefs were"} left in the ` +
       "repository, disabled.";
+  }
+  const bad = (data.invalid || []).length;
+  if (bad) {
+    msg += ` ${bad} could not be imported — the reason is written in ` +
+      `${bad === 1 ? "that brief" : "those briefs"} in the repository.`;
   }
   // Honest reporting: a selection made against a stale preview imports what is
   // still published and says so rather than claiming the rest moved.

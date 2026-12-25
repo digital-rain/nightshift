@@ -203,8 +203,10 @@ def test_copy_updates_a_named_task_in_place_and_appends_the_rest(
         _copy_entry("busy", "Too late.\n", started=True),   # refused, see below
     ])
     assert imported == [
-        {"task": "alpha", "title": "alpha", "replaced": True},
-        {"task": "fresh", "title": "fresh", "replaced": False},
+        {"kind": "task", "task": "alpha", "title": "alpha",
+         "replaced": True, "converted": False},
+        {"kind": "task", "task": "fresh", "title": "fresh",
+         "replaced": False, "converted": False},
     ]
     assert (tasks_root / "main" / "alpha.md").read_text() == "Corrected alpha.\n"
     assert not (tasks_root / "main" / "alpha-2.md").exists()
@@ -420,7 +422,8 @@ def test_import_of_nothing_selected_is_a_no_op(tmp_path: Path) -> None:
             "/api/queue/repo-tasks/import", json={"sources": []}
         ).json()
         assert data == {
-            "imported": [], "deduped": [], "refused": [], "removed": False,
+            "imported": [], "deduped": [], "refused": [], "invalid": [],
+            "removed": False,
             "warning": None, "missing": [],
         }
         assert client.get("/api/queue/repo-tasks").json()["count"] == 1
@@ -471,7 +474,8 @@ def test_republishing_a_name_updates_the_queued_task_in_place(
         assert preview[0]["started"] is False
         data = client.post("/api/queue/repo-tasks/import").json()
         assert data["imported"] == [
-            {"task": "alpha", "title": "alpha", "replaced": True}
+            {"kind": "task", "task": "alpha", "title": "alpha",
+             "replaced": True, "converted": False}
         ]
         assert data["refused"] == []
         assert data["removed"] is True

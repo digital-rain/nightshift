@@ -450,7 +450,10 @@ def register_worker_api(
             enhanced=bool(order.get("enhanced", False)),
             workflow=wf_persisted,
             kind=d_meta.get("kind") or None,
-            schedule=d_meta.get("schedule") or None,
+            schedule=(
+                (d_meta.get("schedule") or None)
+                if d_meta.get("kind") == RUN_KIND else None
+            ),
         )
         if attempt is None:
             return None

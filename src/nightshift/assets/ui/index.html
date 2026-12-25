@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Nightshift</title>
-    <link rel="stylesheet" href="style.css?v=2" />
+    <link rel="stylesheet" href="style.css?v=3" />
   </head>
   <body data-view="now">
     <!-- Top bar: brand + global actions only (transport lives at the bottom). -->
@@ -549,9 +549,9 @@
          page mounts. -->
     <script src="analytics.js"></script>
     <script src="schedules.js"></script>
-    <!-- One-off new URL: copies cached before the manager sent no-cache would
-         otherwise survive a reload. Later changes need no bump. -->
-    <script src="app.js?v=2"></script>
+    <!-- The version skips copies cached from a manager started before it sent
+         no-cache (68cfb57). Once every manager does, changes need no bump. -->
+    <script src="app.js?v=3"></script>
     <!-- Workflow editor panel (workflow-editor spec §5): loaded after app.js so
          it can reuse its globals (getJSON, expando, renderMarkdown, setView). -->
     <script src="workflow-editor.js"></script>

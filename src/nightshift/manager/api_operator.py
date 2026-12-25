@@ -1168,7 +1168,7 @@ def register_operator_api(
         _resolve_queue=_resolve_queue,
         _queue_exists=_queue_exists,
         _queue_repo=_queue_repo,
-        _commit=_commit,
+        tasks_repo=tasks_repo,
         _emit=_emit,
         _executors=_executors,
         _store=_store,
