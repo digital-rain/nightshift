@@ -242,7 +242,8 @@ def _janitor_run(block: dict[str, Any]) -> _ReadOnlyRun:
         shutil.rmtree(path, ignore_errors=True)
         found = len(report["findings"])
         line = (
-            f"survey: {len(report['add'])} rows" if block["survey"]
+            f"survey: {len(report.get('add') or [])} "
+            f"{'new ' if block.get('rescan') else ''}rows" if block["survey"]
             else f"reviewed {', '.join(r['name'] for r in block['rows'])}: "
             f"{found} finding{'' if found == 1 else 's'}"
         )

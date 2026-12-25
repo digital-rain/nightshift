@@ -319,3 +319,54 @@ def test_a_finding_called_order_can_be_edited(workspace: Path) -> None:
         (name,) = names(client)
         r = client.put(f"/api/findings/{name}?queue=", json={"title": "O", "body": "b"})
         assert r.status_code == 200, r.text
+
+
+def discover(client: TestClient, status: int = 200, **body: Any) -> dict[str, Any]:
+    r = client.post("/api/janitor/discover?queue=", json=body)
+    assert r.status_code == status, r.text
+    return r.json()
+
+
+def test_discover_works_while_off_and_leaves_it_off(workspace: Path) -> None:
+    with client_for(workspace, Clock()) as client:
+        before = commits(workspace)
+        state = discover(client)
+        assert not state["on"] and state["timing"]["open_run"]
+        assert commits(workspace) == before + 1 and tasks_log(workspace) == ""
+        assert "already has a run" in discover(client, 409)["error"]
+        # Turning it on for the first time afterwards still queues its first run.
+        client.delete(f"/api/tasks/{state['timing']['open_run']['task']}?queue=")
+        assert put(client, on=True)["timing"]["open_run"]
+
+
+def test_discover_needs_the_right_repo(tmp_path: Path) -> None:
+    workspace = build_workspace(tmp_path, tasks={}, main_repo=None)
+    with client_for(workspace, Clock()) as client:
+        assert "no repository" in discover(client, 409)["error"]
+        assert client.post("/api/janitor/discover?queue=nowhere").status_code == 404
+
+
+def test_discover_again_after_a_failure(workspace: Path) -> None:
+    with client_for(workspace, Clock()) as client:
+        put(client, on=True)
+        path = fail_the_run(workspace, client)
+        assert discover(client, 409)["failed_run"] == path.stem
+        state = discover(client, delete_failed_run=True)
+        assert state["timing"]["active"] and not state["timing"]["open_run"]["failed"]
+
+
+def test_removed_rows_are_remembered_until_put_back(workspace: Path) -> None:
+    def edit(**body: Any) -> dict[str, Any]:
+        r = client.put("/api/janitor/inventory?queue=", json=body)
+        return r.json()["inventory"]
+
+    with client_for(workspace, Clock()) as client:
+        edit(rows=FULL)
+        assert edit(removed=[AREA])["removed"] == [AREA]
+        # A renamed row's old name is not added again either.
+        held = edit(rows=[{"kind": "concept", "name": "pricing", "was": IDEA}])
+        assert held["removed"] == [AREA, IDEA]
+        assert edit(rows=[AREA])["removed"] == [IDEA]
+        # Turning on keeps the memory; a new inventory does not.
+        assert put(client, on=True)["inventory"]["removed"] == [IDEA]
+        assert put(client, on=True, new_inventory=True)["inventory"]["removed"] == []

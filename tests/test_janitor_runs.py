@@ -365,7 +365,9 @@ def test_a_run_of_the_old_repo_does_not_fill_the_new_inventory(
         agent.before = lambda _cwd: rebind(client, new_inventory=True)
         loop.run_once()
         assert "reviewed longitude" in last(client)["result_line"]
-        assert janitor.inventory(tasks_root(workspace)) == {"repo": "other", "rows": []}
+        assert janitor.inventory(tasks_root(workspace)) == {
+            "repo": "other", "rows": [], "removed": [],
+        }
 
 
 def test_a_waiting_survey_takes_the_new_repo(tmp_path: Path, agent: Agent) -> None:
@@ -417,3 +419,43 @@ def test_one_worker_must_be_able_to_do_all_of_a_run() -> None:
     assert unroutable(
         {None: [run]}, janitor_workers=able, dedication={"main": ["old"]}, **everyone
     )
+
+
+def test_discover_adds_to_an_inventory_and_changes_nothing_in_it(
+    workspace: Path, agent: Agent
+) -> None:
+    root = tasks_root(workspace)
+    turn_on(workspace, max_open=1)
+    old = {"kind": "area", "name": "src/old"}
+    janitor.edit_inventory(root, "main", rows=[{**AREA, "note": "mine"}, old, IDEA], removed=[])
+    janitor.edit_inventory(root, "main", rows=[], removed=[IDEA])
+    before = janitor.inventory(root)["rows"]
+    # The limit on open work does not hold a survey: it files nothing.
+    (root / "main" / "found.md").write_text("---\nfound_by: x\ndisabled: true\n---\nx")
+    new = {"kind": "area", "name": "src/new"}
+    agent.report = {"add": [{**AREA, "name": "src/billing/"}, IDEA, new], "retire": [old]}
+    with client_for(workspace, Clock()) as client:
+        loop, _ = worker(client, workspace)
+        (first,) = (t for t in queue(client) if t.startswith("_janitor"))
+        client.delete(f"/api/tasks/{first}?queue=")
+        for added in (1, 0):
+            r = client.post("/api/janitor/discover?queue=")
+            assert r.status_code == 200, r.text
+            assert loop.run_once()
+            assert last(client)["status"] == "completed"
+            rows = janitor.inventory(root)["rows"]
+            assert rows[:2] == before and [r["name"] for r in rows[2:]] == ["src/new"]
+            assert janitor.last_run(root)["added"] == added
+            agent.report = {"add": []}  # nothing new is a success, too
+    assert "already has these rows" in agent.prompts[0]
+    assert "- area `src/old`" in agent.prompts[0]
+    assert "removed these rows. Do not list them:\n\n- concept `price`" in agent.prompts[0]
+
+
+def test_discover_fills_an_empty_inventory_while_off(workspace: Path, agent: Agent) -> None:
+    with client_for(workspace, Clock()) as client:
+        assert client.post("/api/janitor/discover?queue=").status_code == 200
+        assert worker(client, workspace)[0].run_once()
+        state = client.get("/api/janitor?queue=").json()
+        assert not state["on"] and len(state["inventory"]["rows"]) == 2
+        assert state["inventory"]["repo"] == "longitude"

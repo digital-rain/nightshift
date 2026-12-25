@@ -246,6 +246,7 @@ def build_work_order(
         config_blob["janitor"] = janitor.work_block(
             tasks_root, tasks_rel, repo,
             resolve_prompt_text(workspace, "janitor.md") or "",
+            survey=meta.get(janitor.SURVEY_KEY) is True,
         )
 
     # Docs resolution pass (spec §3.1 / plan phase 2). A task with neither

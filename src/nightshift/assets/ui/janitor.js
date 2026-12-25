@@ -28,9 +28,10 @@ async function sendJanitor(queue, method, path, body) {
   if (ok) return data;
   if (data && data.inventory_repo) return { ask: data.inventory_repo };
   if (data && data.failed_run && !body.delete_failed_run) {
-    if (!confirm(
-      `"${data.failed_run}" is still failed. Delete it and re-activate the Janitor?\n\n`
-      + "To keep it, cancel, then fix or retry it: the Janitor re-activates when it succeeds.",
+    if (!confirm(path === "/discover"
+      ? `"${data.failed_run}" is still failed. Delete it and discover again?`
+      : `"${data.failed_run}" is still failed. Delete it and re-activate the Janitor?\n\n`
+        + "To keep it, cancel, then fix or retry it: the Janitor re-activates when it succeeds.",
     )) return null;
     return sendJanitor(queue, method, path, { ...body, delete_failed_run: true });
   }
@@ -117,6 +118,22 @@ function showJanitor(page, data) {
   page.data = data;
   page.draft = janitorDraft(data);
   paintJanitor(page);
+}
+
+// Called with the page's periodic refresh: while a run is open, show what it does
+// to the inventory. Never repaints over something the operator is editing.
+async function refreshJanitor() {
+  const page = janitorPage;
+  const idle = () => page && page === janitorPage && page.section.isConnected
+    && page.data.timing.open_run && !page.edit && !page.ask
+    && !page.section.contains(document.activeElement)
+    && !Object.keys(janitorChanges(page)).length;
+  if (!idle()) return;
+  const before = page.data;
+  let data;
+  try { data = await getJSON(janitorURL(page.queue)); } catch { return; }
+  if (page.data !== before || !idle()) return;
+  if (JSON.stringify(data) !== JSON.stringify(before)) showJanitor(page, data);
 }
 
 // ----- the section ---------------------------------------------------------
@@ -307,7 +324,8 @@ function janitorFacts({ data, queue }) {
   if (last) {
     const what = last.survey ? "Surveyed the repository"
       : `Reviewed ${last.rows.map((r) => r.name).join(", ")}`;
-    const found = last.survey ? ""
+    const found = last.survey
+      ? (last.added === undefined ? "" : `, ${last.added} row${last.added === 1 ? "" : "s"} added`)
       : `, ${last.findings} finding${last.findings === 1 ? "" : "s"}`;
     frag.append(janitorField("Last run", janitorButton(
       `${what} ${formatWhen(last.at)}${found}`, () => openTaskIn(last.task, queue), "link-btn")));
@@ -318,7 +336,7 @@ function janitorFacts({ data, queue }) {
 // "29 areas, 4 runs a day: a full pass takes about 7 days".
 function janitorPace({ inventory, pace }) {
   const areas = inventory.rows.length;
-  if (!areas) return "No inventory yet: the first run surveys the repository";
+  if (!areas) return "No inventory yet: Discover, or the first run, fills it";
   if (!pace) return `${areas} areas`;
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const tidy = (n) => Number(n.toFixed(1));
@@ -332,11 +350,12 @@ function janitorPace({ inventory, pace }) {
 
 function janitorInventory(page) {
   const { rows } = page.data.inventory;
-  const { panel, body } = expando(`Inventory (${rows.length})`, { open: !!page.inventoryOpen || !!page.edit });
+  const { panel, body } = expando(inventoryTitle(page.data), { open: page.inventoryOpen ?? (!rows.length || !!page.edit) });
   panel.querySelector(".xpanel-head").addEventListener("click", () => {
     page.inventoryOpen = panel.classList.contains("open");
   });
   const same = (r) => page.edit && page.edit.was && page.edit.was.kind === r.kind && page.edit.was.name === r.name;
+  body.append(inventoryDiscover(page));
   for (const row of rows) body.append(same(row) ? inventoryForm(page) : inventoryRow(page, row));
   if (page.edit && !page.edit.was) {
     body.append(inventoryForm(page));
@@ -347,6 +366,40 @@ function janitorInventory(page) {
     }));
   }
   return panel;
+}
+
+// "Inventory (30) · 15 sessions for a full pass, about 15 days", from the saved
+// settings and schedule.
+function inventoryTitle({ inventory, settings, pace }) {
+  const areas = inventory.rows.length;
+  if (!areas) return "Inventory (0)";
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const time = pace ? `, about ${count(Math.max(1, Math.round(pace.days)), "day")}` : "";
+  return `Inventory (${areas}) · ${count(Math.ceil(areas / settings.areas_per_run), "session")} for a full pass${time}`;
+}
+
+// Discover asks an agent to list what is worth reviewing. It only adds rows.
+function inventoryDiscover(page) {
+  const { data, queue } = page;
+  const run = data.timing.open_run;
+  const row = document.createElement("div");
+  row.className = "settings-row";
+  const button = janitorButton("Discover", () => janitorAct(page, () =>
+    sendJanitor(queue, "POST", "/discover", {})));
+  let note = data.inventory.rows.length
+    ? "Looks for areas and concepts that are not listed yet. Your rows stay as they are, and ones you removed are not added again."
+    : "An agent reads the repository and lists what is worth reviewing. You can then change the list.";
+  if (data.unavailable) {
+    note = data.unavailable;
+  } else if (run && run.failed) {
+    note = "The last run failed. Discover asks before it deletes that run.";
+  } else if (run) {
+    note = run.waiting === "running" ? "A run is in progress." : `A run is waiting: ${run.waiting}.`;
+  }
+  row.append(button, janitorNote(note));
+  if (run) row.append(janitorButton("Open the run", () => openTaskIn(run.task, queue), "link-btn"));
+  button.disabled = !!data.unavailable || !!(run && !run.failed);
+  return row;
 }
 
 function inventoryRow(page, row) {

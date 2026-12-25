@@ -176,7 +176,15 @@ def build_janitor_prompt(
     The format is this worker's own asset and not part of the instructions,
     because the check of the report is this version's too."""
     if block["survey"]:
-        asked = "The inventory is empty. Do a **survey**.\n"
+        asked = "Do a **survey**.\n"
+        for rows, intro in (
+            (block.get("known"), "The inventory already has these rows. List only what they "
+             "do not cover, or nothing if they cover everything:"),
+            (block.get("removed"), "The operator removed these rows. Do not list them:"),
+        ):
+            if rows:
+                asked += f"\n{intro}\n\n"
+                asked += "".join(f"- {r['kind']} `{r['name']}`\n" for r in rows)
     else:
         asked = "Review these rows of the inventory, and only these:\n\n"
         for row in block["rows"]:

@@ -78,7 +78,7 @@ def test_first_switch_on_makes_the_files_and_queues_a_run(root: Path) -> None:
     assert tasks(root) == [run]
     item = schedules.read_schedule(root, REL, JANITOR_ID)
     assert (item.active, item.rule_text, item.title) == (True, "daily at 02:00", "Janitor")
-    assert janitor.inventory(root, REL) == {"repo": "longitude", "rows": []}
+    assert janitor.inventory(root, REL) == {"repo": "longitude", "rows": [], "removed": []}
     assert janitor.read_settings(root, REL) == janitor.Settings(1, 3, 20, False, None, "")
 
 
@@ -110,7 +110,7 @@ def test_a_new_inventory_starts_with_a_survey(root: Path) -> None:
         new_inventory=True,
     )
     assert later is not None
-    assert janitor.inventory(root, REL) == {"repo": "other", "rows": []}
+    assert janitor.inventory(root, REL) == {"repo": "other", "rows": [], "removed": []}
 
 
 @pytest.mark.parametrize("changes", [

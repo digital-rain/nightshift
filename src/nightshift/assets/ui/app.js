@@ -763,6 +763,7 @@ async function loadQueue() {
   await loadBlocked();
   await loadSchedules();
   await loadFindings();
+  refreshJanitor();
   renderPlayFilter();
   // When the main queue is active it *is* the library, so keep that row's count
   // in step with the queue we just loaded.

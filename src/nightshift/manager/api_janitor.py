@@ -212,6 +212,43 @@ def register_janitor_api(
             return _error(str(exc), 409)
         return JSONResponse({"task": task})
 
+    @app.post("/api/janitor/discover")
+    async def discover(
+        body: JanitorResume | None = None, queue: str | None = None
+    ) -> JSONResponse:
+        """Queue a survey that adds to the inventory, also while it is off."""
+        target = _resolve_queue(queue)
+        if not _queue_exists(target):
+            return _missing_queue()
+
+        def check(tasks_rel: str) -> None:
+            if reason := _unavailable(target):
+                raise ValueError(reason)
+            janitor.check_repo(tasks_root, tasks_rel, _queue_repo(target))
+
+        def job(tasks_rel: str) -> None:
+            check(tasks_rel)
+            repo = _queue_repo(target)
+            assert repo is not None  # _unavailable
+            janitor.discover(tasks_root, tasks_rel, datetime.now(UTC), repo=repo)
+            item = schedules.read_schedule(tasks_root, tasks_rel, janitor.JANITOR_ID)
+            if item.paused_reason == schedules.BY_FAILURE:
+                # The failed run was just deleted, so nothing else would lift it.
+                schedules.resume(tasks_root, tasks_rel, janitor.JANITOR_ID)
+
+        try:
+            refused = await _schedules.reopen(
+                target, janitor.JANITOR_ID, bool(body and body.delete_failed_run),
+                "nightshift: discover what the janitor should review", job, check=check,
+            )
+        except janitor.DamagedFile:
+            raise
+        except janitor.OtherRepo as exc:
+            return _error(f"{exc}. Turn the Janitor on to choose what to do with it.", 409)
+        except ValueError as exc:
+            return _error(str(exc), 409)
+        return refused or JSONResponse(await _state(target))
+
     @app.post("/api/janitor/resume")
     async def resume_janitor(
         body: JanitorResume | None = None, queue: str | None = None

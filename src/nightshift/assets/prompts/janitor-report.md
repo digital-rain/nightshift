@@ -22,7 +22,8 @@ Write `$OUTPUT_DIR/report.json`:
 - `add` lists new rows worth reviewing later, and may be left out.
 - `retire` lists rows whose subject no longer exists, and may be left out.
   A row you were given that no longer exists goes here instead of in `rows`.
-- For a survey, `add` lists the whole inventory, `rows` is empty, and there are no findings.
+- For a survey, `add` lists every row the inventory should gain, `rows` and `retire` are empty, and there are no findings.
+  `add` may be empty only if the inventory already has rows.
 
 Write each finding as its own file, `$OUTPUT_DIR/findings/1-<name>.md`, `2-<name>.md` and so on, the most harmful first:
 

@@ -49,6 +49,8 @@ JANITOR_DIR = "janitor"
 KINDS = ("concept", "area")
 # A finding, and the task it becomes, name the run that found it.
 FOUND_BY = "found_by"
+# On the brief of a run asked to survey although the inventory has rows.
+SURVEY_KEY = "janitor_survey"
 DEFAULT_RULE = "daily at 02:00"
 # setting -> (default, lowest, highest)
 LIMITS = {
@@ -254,9 +256,8 @@ def save_settings(
     if not index.exists():
         _write_json(index, {"order": [], "removed": []})
     if on:
-        inventory = _read_json(folder / "inventory.json")
-        rows = [] if new_inventory else inventory.get("rows") or []
-        _write_json(folder / "inventory.json", {"repo": repo, "rows": rows})
+        kept = {"rows": [], "removed": []} if new_inventory else inventory(tasks_root, tasks_rel)
+        _write_json(folder / "inventory.json", {**kept, "repo": repo})
     if read_settings(tasks_root, tasks_rel).auto_promote:
         promote_all(tasks_root, tasks_rel)
     first = current is None or not current.last_task or new_inventory
@@ -309,18 +310,20 @@ def _new_row(row: dict[str, str]) -> dict[str, str]:
 
 
 def inventory(tasks_root: Path, tasks_rel: str = "main") -> dict[str, Any]:
-    """``{repo, rows}``: ``repo`` is the one the rows describe. The file may be
-    written by hand (spec §12), so its rows are checked."""
+    """``{repo, rows, removed}``: ``repo`` is the one the rows describe, and
+    ``removed`` the rows the operator took out, which no run adds again. The file
+    may be written by hand (spec §12), so its rows are checked."""
     label = f"{tasks_rel}/{JANITOR_DIR}/inventory.json"
     data = _read_json(_dir(tasks_root, tasks_rel) / "inventory.json", label)
-    rows = data.get("rows") or []
-    if not isinstance(rows, list):
-        raise DamagedFile(f"{label}: rows must be a list")
+    rows, removed = data.get("rows") or [], data.get("removed") or []
+    if not isinstance(rows, list) or not isinstance(removed, list):
+        raise DamagedFile(f"{label}: rows and removed must be lists")
     try:
+        removed = [_row(row) for row in removed]
         rows = [{**row, **_row(row)} if isinstance(row, dict) else _row(row) for row in rows]
     except ValueError as exc:
         raise DamagedFile(f"{label}: {exc}") from exc
-    return {"repo": data.get("repo"), "rows": rows}
+    return {"repo": data.get("repo"), "rows": rows, "removed": removed}
 
 
 def check_repo(
@@ -354,9 +357,11 @@ def edit_inventory(
 ) -> None:
     """Apply the operator's edits. They are changes rather than the whole list,
     so rows a run added while the page was open are not lost. A row with ``was``
-    is that row edited, and keeps its history."""
+    is that row edited, and keeps its history. A name taken out is remembered,
+    unless the operator puts it back."""
     data = inventory(tasks_root, tasks_rel)
     gone = {_key(_row(r)) for r in removed}
+    taken_out = {_key(r): r for r in [*data["removed"], *map(_row, removed)]}
     current = [r for r in data["rows"] if _key(r) not in gone]
     for raw in rows:
         wanted = _row(raw)
@@ -367,12 +372,16 @@ def edit_inventory(
         if target is None:
             target = _new_row(wanted)
             current.append(target)
+        elif old != _key(wanted):
+            taken_out[_key(target)] = _row(target)
         target |= wanted
         if "note" in raw:
             target["note"] = str(raw["note"] or "").strip()
-    _write_json(
-        _dir(tasks_root, tasks_rel) / "inventory.json", {**data, "rows": current}
-    )
+    present = {_key(r) for r in current}
+    _write_json(_dir(tasks_root, tasks_rel) / "inventory.json", {
+        **data, "rows": current,
+        "removed": [r for key, r in taken_out.items() if key not in present],
+    })
 
 
 # --------------------------------------------------------------------------- #
@@ -592,6 +601,24 @@ def run_now(
     return schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
 
 
+def discover(tasks_root: Path, tasks_rel: str, now: datetime, *, repo: str) -> str:
+    """Queue a survey, whether the Janitor is on or off and whether or not there
+    are rows, and return the run's name. The limit on open work does not hold it,
+    because a survey reports no findings."""
+    check_repo(tasks_root, tasks_rel, repo)
+    path = _settings_path(tasks_root, tasks_rel)
+    if not path.is_file():
+        save_settings(tasks_root, tasks_rel, {}, now=now, on=False)
+    never_ran = not schedules.read_schedule(tasks_root, tasks_rel, JANITOR_ID).last_task
+    name = schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
+    brief = tasks_root / tasks_rel / f"{name}.md"
+    brief.write_text(set_frontmatter_text(brief.read_text(), {SURVEY_KEY: True}))
+    if never_ran:
+        # Turning the Janitor on for the first time still queues its first run.
+        path.write_text(set_frontmatter_text(path.read_text(), {"last_task": None}))
+    return name
+
+
 def is_run(meta: dict[str, Any]) -> bool:
     return meta.get("kind") == schedules.RUN_KIND and meta.get("schedule") == JANITOR_ID
 
@@ -625,17 +652,23 @@ def filed_work(tasks_root: Path, repo: str) -> list[dict[str, Any]]:
 
 
 def work_block(
-    tasks_root: Path, tasks_rel: str, repo: str, prompt_text: str
+    tasks_root: Path, tasks_rel: str, repo: str, prompt_text: str,
+    *, survey: bool = False,
 ) -> dict[str, Any]:
     """The janitor part of a run's work order. ``rows`` and ``max_findings`` are
     also kept on the attempt, because the report is checked against them, and
     ``repo``, because the playlist's may change before the report arrives."""
     check_repo(tasks_root, tasks_rel, repo)
     settings = read_settings(tasks_root, tasks_rel)
-    rows = choose_rows(inventory(tasks_root, tasks_rel)["rows"], settings.areas_per_run)
+    held = inventory(tasks_root, tasks_rel)
+    rows = [] if survey else choose_rows(held["rows"], settings.areas_per_run)
     return {
         "rows": rows,
         "survey": not rows,
+        # What a survey need not list: the rows there are, and the ones removed.
+        "known": [_row(r) for r in held["rows"]] if not rows else [],
+        "removed": held["removed"] if not rows else [],
+        "rescan": not rows and bool(held["rows"]),
         "max_findings": settings.max_findings,
         "repo": repo,
         "prompt_text": prompt_text,
@@ -646,7 +679,7 @@ def work_block(
 
 def persisted_block(block: dict[str, Any]) -> dict[str, Any]:
     """What an attempt remembers of :func:`work_block`."""
-    kept = {key: block[key] for key in ("rows", "survey", "max_findings", "repo")}
+    kept = {key: block[key] for key in ("rows", "survey", "rescan", "max_findings", "repo")}
     return {"kind": "janitor", **kept}
 
 
@@ -767,7 +800,9 @@ def check_report(report: object, block: dict[str, Any]) -> Report:
         raise ValueError(f"the report leaves out the row {sorted(missing)[0][1]}")
     items = _list(report, "findings")
     if block["survey"]:
-        if not add:
+        # Rows whose subject has gone are retired when their turn comes.
+        retire = []
+        if not add and not block.get("rescan"):
             raise ValueError("the survey returned no rows")
         if items:
             raise ValueError("a survey reports no findings")
@@ -782,10 +817,11 @@ def check_report(report: object, block: dict[str, Any]) -> Report:
 
 
 def _update_rows(
-    rows: list[dict[str, Any]], report: Report, now: datetime
+    rows: list[dict[str, Any]], removed: list[dict[str, str]],
+    report: Report, now: datetime,
 ) -> list[dict[str, Any]]:
-    """The inventory after a run. A row the operator removed meanwhile stays
-    removed: only rows still there are touched."""
+    """The inventory after a run. Rows already there win over added ones, and a
+    row the operator removed, before the run or during it, stays removed."""
     swept = {_key(s.row): s for s in report.sweeps}
     retired = {_key(r) for r in report.retire}
     done = {"last_swept": stamp(now), "last_commit": report.commit}
@@ -803,7 +839,8 @@ def _update_rows(
                 {**part, **done, "note": sweep.note} if reviewed else _new_row(part)
                 for part, reviewed in sweep.split
             )
-    out += (_new_row(r) for r in report.add)
+    gone = {_key(r) for r in removed}
+    out += (_new_row(r) for r in report.add if _key(r) not in gone)
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for row in out:
         unique.setdefault(_key(row), row)
@@ -842,7 +879,7 @@ def record(
         check_repo(tasks_root, tasks_rel, reviewed)
         data["repo"] = reviewed
     # Before the first write, so an inventory that cannot be updated saves nothing.
-    rows = _update_rows(data["rows"], report, now)
+    rows = _update_rows(data["rows"], data["removed"], report, now)
     folder = _dir(tasks_root, tasks_rel) / "findings"
     folder.mkdir(parents=True, exist_ok=True)
     for waiting in findings(tasks_root, tasks_rel):
@@ -866,7 +903,9 @@ def record(
     index["order"] = [*(index.get("order") or []), *names]
     index["last_run"] = {
         "task": task, "at": stamp(now), "survey": block["survey"],
-        "rows": [_row(r) for r in block["rows"]], **result,
+        "rows": [_row(r) for r in block["rows"]],
+        "added": len({_key(r) for r in rows} - {_key(r) for r in data["rows"]}),
+        **result,
     }
     index["recorded"] = dict(
         [*recorded.items(), (run_id, result)][-_RECORDED_KEPT:]

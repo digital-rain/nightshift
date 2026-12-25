@@ -163,6 +163,12 @@ When the inventory is empty, the run is a survey.
 It reads the repo and returns rows, with no findings.
 A survey that returns no rows is a failure.
 
+**Discover** (added 2026-12-25, operator).
+The button queues a survey at any time, whether the Janitor is on or off and whether or not there are rows.
+With rows, the survey only adds: it is given the rows there are, it retires none, and finding nothing new is a success.
+Rows the operator removed or renamed are remembered in `inventory.json` under `removed`, and no run adds them again until the operator does.
+The limit on open work does not hold it, because it reports no findings.
+
 **Keeping it current.**
 Any run may add rows, split a row that is too big, or retire a row whose subject no longer exists.
 The unreviewed parts of a split row are recorded as never swept.
@@ -314,7 +320,8 @@ Each run in History links to its findings that still exist and shows the rows it
 A *Janitor* section holds the switch, all the settings in §5, the last and next run, *Run now*, the pace estimate and *Forget removed findings*.
 Beside *Auto-promote* it says "Also promotes the 4 findings waiting now" when there are any.
 If the Janitor paused after a failure, it says so, with a link to the failed run and *Resume*.
-Below it, *Inventory* lists the rows with their last sweep and note, and lets the operator add, edit or remove a row.
+Below it, *Inventory* lists the rows with their last sweep and note, and lets the operator add, edit or remove a row, or *Discover* rows (§6).
+Its header says how many sessions a full pass takes with the saved settings and schedule.
 
 **Scheduled tab.**
 The Janitor is listed with its next run and state.
@@ -334,6 +341,7 @@ All endpoints take the existing `?queue=` parameter.
 | `GET /api/janitor` | Settings, status, pace, inventory |
 | `PUT /api/janitor` | Change settings, including on/off |
 | `POST /api/janitor/run` | Run now |
+| `POST /api/janitor/discover` | Survey the repo and add to the inventory |
 | `POST /api/janitor/resume` | Resume after a failure |
 | `PUT /api/janitor/inventory` | Save edited rows |
 | `DELETE /api/janitor/removed` | Forget removed findings |

@@ -185,6 +185,8 @@ What it finds waits under *FINDINGS* on Up Next, and stays there until you act o
 With *Auto-promote* on, findings go straight to UP NEXT. Those that need a decision from you arrive disabled.
 
 The schedule, the number of areas and findings per run and the inventory are on the same page.
+*Discover* fills the inventory from the repository, also before you turn the Janitor on, so that you can edit it first.
+Use it again when the repository has grown: it adds what is missing and leaves your rows alone.
 The model is *Janitor model* in Settings → Models, and changing it needs a manager restart.
 
 ## Add a second worker

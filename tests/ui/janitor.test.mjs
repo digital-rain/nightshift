@@ -20,6 +20,7 @@ class Node {
   append(...kids) { this.children.push(...kids); }
   addEventListener(type, fn) { this.on[type] = fn; }
   setAttribute(k, v) { this.attrs[k] = v; }
+  contains() { return false; }
   querySelector() { return new Node(); }
   scrollIntoView() { this.scrolled = true; }
 }
@@ -43,12 +44,13 @@ const janitorState = (more = {}) => ({
 
 // `answers` are given to the changes sent, in order; the last one repeats.
 function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
+  const shown = { data };
   const calls = [], asked = [], alerts = [], opened = [];
   const globals = {
     state: { activePlaylist: "side" },
     LIBRARY_QUEUE: "__library__",
-    document: { createElement: (t) => new Node(t), createDocumentFragment: () => new Node("frag") },
-    getJSON: async () => data,
+    document: { activeElement: null, createElement: (t) => new Node(t), createDocumentFragment: () => new Node("frag") },
+    getJSON: async () => shown.data,
     sendJSON: async (url, method, body) => {
       if (url === "/api/schedules/preview") return { ok: true, data: { next: [] } };
       calls.push([method, url, body]);
@@ -63,7 +65,12 @@ function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
     metaGrid: (pairs) => { const n = new Node(); n.textContent = pairs.flat().join(" "); return n; },
     markdownField: () => new Node(),
     smallBadge: () => new Node(),
-    expando: () => ({ panel: new Node(), body: new Node() }),
+    expando: (caption) => {
+      const panel = new Node(), body = new Node();
+      panel.textContent = caption;
+      panel.append(body);
+      return { panel, body };
+    },
     labeledSegment: (_l, aria, locked, rerender, options) => {
       const seg = new Node();
       for (const [text, get, set] of options) {
@@ -80,9 +87,9 @@ function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
   };
   const api = new Function(...Object.keys(globals), `${ui("schedules.js")}
     ${ui("janitor.js")}
-    return { janitorSection, janitorPace, saveJanitorDraft, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
+    return { janitorSection, janitorPace, saveJanitorDraft, refreshJanitor, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
       page: () => janitorPage };`)(...Object.values(globals));
-  return { api, calls, asked, alerts, opened };
+  return { api, shown, calls, asked, alerts, opened };
 }
 async function open(data, options, queue = "side") {
   const h = harness(data, options);
@@ -102,7 +109,7 @@ test("the pace is stated in the spec's words", () => {
   assert.equal(pace(29, 4, 7.25), "29 areas, 4 runs a day: a full pass takes about 7 days");
   assert.equal(pace(1, 1, 1), "1 area, 1 run a day: a full pass takes about 1 day");
   assert.equal(pace(3, 0.5, 6), "3 areas, a run every 2 days: a full pass takes about 6 days");
-  assert.match(pace(0, 1, 0), /first run surveys/);
+  assert.match(pace(0, 1, 0), /Discover, or the first run/);
 });
 
 test("the switch is disabled, with the reason, when there is no repository", async () => {
@@ -197,6 +204,46 @@ test("opening the Janitor's schedule leads to its section on the info page", asy
   assert.equal(section.scrolled, true);
   h.api.openJanitor(null);
   assert.equal(h.opened[1], "__library__");
+});
+
+const rows = (n) => ({ repo: "shop", rows: Array.from({ length: n }, (_, i) => ({ kind: "area", name: `src/${i}`, note: "" })) });
+
+test("the inventory's title says how many sessions a full pass takes", async () => {
+  const title = async (n, areas, pace) => {
+    const data = janitorState({ inventory: rows(n), pace });
+    data.settings.areas_per_run = areas;
+    return textOf((await open(data)).section);
+  };
+  assert.match(await title(30, 1, { days: 30 }), /Inventory \(30\) · 30 sessions for a full pass, about 30 days/);
+  assert.match(await title(5, 2, { days: 0.4 }), /Inventory \(5\) · 3 sessions for a full pass, about 1 day/);
+  assert.match(await title(2, 5, null), /Inventory \(2\) · 1 session for a full pass/);
+  assert.match(await title(0, 1, null), /Inventory \(0\)/);
+});
+
+test("Discover works while the Janitor is off, and waits for an open run", async () => {
+  const h = await open(janitorState({ on: false }));
+  await button(h.section, "Discover").on.click();
+  assert.deepEqual(h.calls, [["POST", "/api/janitor/discover?queue=side", {}]]);
+  const busy = janitorState();
+  busy.timing.open_run = { task: "_janitor-run-1", failed: false, waiting: "running" };
+  const b = await open(busy);
+  assert.equal(button(b.section, "Discover").disabled, true);
+  assert.match(textOf(b.section), /A run is in progress\./);
+  busy.timing.open_run.failed = true;
+  assert.equal(button((await open(busy)).section, "Discover").disabled, false);
+});
+
+test("the rows appear when the run ends, unless something is being edited", async () => {
+  const busy = janitorState();
+  busy.timing.open_run = { task: "_janitor-run-1", failed: false, waiting: "running" };
+  const h = await open(busy);
+  h.shown.data = janitorState({ inventory: rows(2) });
+  h.api.page().draft.max_open = 7;
+  await h.api.refreshJanitor();
+  assert.match(textOf(h.section), /Inventory \(0\)/);
+  h.api.page().draft.max_open = 20;
+  await h.api.refreshJanitor();
+  assert.match(textOf(h.section), /Inventory \(2\)/);
 });
 
 for (const [name, fn] of tests) {
