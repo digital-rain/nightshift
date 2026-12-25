@@ -246,8 +246,8 @@ function renderSchedules() {
   for (const item of state.schedules) ul.append(scheduleRow(item));
 }
 
-// One line on what the schedule is doing: [text, needs attention]. `held` is the
-// Janitor's limit on open work.
+// One line on what the schedule is doing: [text, needs attention]. `held` is why
+// the Janitor may not start a run: too much open work, or every row disabled.
 function scheduleState(item) {
   if (item.error) return [`Can't run: ${item.error}`, true];
   if (item.clock_ahead) return ["Its last run is dated in the future", true];

@@ -155,10 +155,17 @@ Each has its own inventory, and both see what the other has filed (§7).
 | `name` | The concept, or the path |
 | `last_swept`, `last_commit` | When it was last reviewed, and at which commit; empty means never |
 | `note` | One or two sentences from the latest sweep, replaced each time |
+| `disabled` | `true` if the operator has disabled the row; otherwise absent |
 
 **Choosing.**
 The manager takes the rows with the oldest `last_swept`; never swept is oldest, and ties go to the higher row.
 The agent does not choose, so it cannot skip or repeat a row.
+
+**Disabling a row** (added 2026-12-25, operator).
+A disabled row stays in the inventory with its history, but no run reviews it until the operator enables it again.
+It does not count towards the pace, and a survey still knows it, so *Discover* does not add it again.
+A run already reviewing the row finishes normally, and the row stays disabled.
+If every row is disabled, no run is created and the Janitor shows why; a run already in the queue waits.
 
 **The survey.**
 When the inventory is empty, the run is a survey.
@@ -176,7 +183,7 @@ Any run may add rows, split a row that is too big, or retire a row whose subject
 The unreviewed parts of a split row are recorded as never swept.
 
 **Pace.**
-A full pass takes (rows ÷ areas per run) runs.
+A full pass takes (enabled rows ÷ areas per run) runs.
 The info page shows it, for example "29 areas, 4 runs a day: a full pass takes about 7 days".
 
 ## 7. The run
@@ -332,7 +339,7 @@ A run opened from it goes back to it, with any unsaved edits still there.
 A *Janitor* section holds the switch, all the settings in §5, the last and next run, *Run now*, the pace estimate and *Forget removed findings*.
 Beside *Auto-promote* it says "Also promotes the 4 findings waiting now" when there are any.
 If the Janitor paused after a failure, it says so, with a link to the failed run and *Resume*.
-Below it, *Inventory* lists the rows with their last sweep and note, and lets the operator add, edit or remove a row, or *Discover* rows (§6).
+Below it, *Inventory* lists the rows with their last sweep and note, and lets the operator add, edit, disable or remove a row, or *Discover* rows (§6).
 Its header says how many sessions a full pass takes with the saved settings and schedule.
 
 **Scheduled tab.**

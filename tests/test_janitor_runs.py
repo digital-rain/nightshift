@@ -239,6 +239,41 @@ def test_a_due_janitor_waits_at_the_limit(workspace: Path, agent: Agent) -> None
         assert run.startswith("_janitor-")
 
 
+def test_with_every_row_disabled_nothing_runs_until_one_is_enabled(
+    workspace: Path, agent: Agent
+) -> None:
+    root, clock = tasks_root(workspace), Clock()
+    turn_on(workspace)
+
+    def disable(value: bool) -> dict[str, Any]:
+        r = client.put("/api/janitor/inventory?queue=", json={
+            "rows": [{**AREA, "disabled": value, "was": AREA}]})
+        assert r.status_code == 200
+        return r.json()
+
+    janitor.edit_inventory(root, "main", rows=[AREA], removed=[])
+    with client_for(workspace, clock) as client:
+        loop, _ = worker(client, workspace)
+        # The run queued by the switch waits: it must not become a survey.
+        assert disable(True)["pace"]["days"] == 0
+        assert not loop.run_once() and agent.prompts == []
+        state = client.get("/api/janitor?queue=").json()
+        assert "every row of the inventory is disabled" in state["timing"]["open_run"]["waiting"]
+        disable(False)
+        assert loop.run_once()
+        assert last(client)["result_line"] == "reviewed src/billing: 0 findings"
+        # And none is created, on schedule or by hand.
+        state = disable(True)
+        assert state["timing"]["held"] == "Waiting: every row of the inventory is disabled"
+        assert client.post("/api/janitor/run?queue=").status_code == 409
+        clock.forward(days=2)
+        tick(client)
+        assert queue(client) == []
+        disable(False)
+        tick(client)
+        assert len(queue(client)) == 1
+
+
 def test_it_works_in_another_playlist(tmp_path: Path, agent: Agent) -> None:
     workspace = build_workspace(tmp_path, tasks={}, queues={
         "side": {"tasks": {}, "config": {"repo": "longitude", "order": []}},

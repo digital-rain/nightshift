@@ -190,6 +190,7 @@ Each run reviews its areas twice: once for duplication, dead code and weak tests
 The second one has its own limit on findings and can be turned off there.
 *Discover* fills the inventory from the repository, also before you turn the Janitor on, so that you can edit it first.
 Use it again when the repository has grown: it adds what is missing and leaves your rows alone.
+*Disable* keeps a row but skips it in every run until you choose *Enable*.
 The model is *Janitor model* in Settings → Models, and changing it needs a manager restart.
 
 ## Add a second worker

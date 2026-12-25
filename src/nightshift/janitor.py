@@ -96,6 +96,15 @@ class OtherRepo(ValueError):
         self.held = held
 
 
+class AllDisabled(ValueError):
+    """There are rows, but the operator has disabled every one."""
+
+    PREFIX = "every row of the inventory is disabled"
+
+    def __init__(self) -> None:
+        super().__init__(self.PREFIX)
+
+
 def _read_json(path: Path, label: str | None = None) -> dict[str, Any]:
     """An absent file is empty. A damaged one raises: treating it as empty would
     let the next write destroy an inventory or a list of removed findings."""
@@ -342,10 +351,16 @@ def check_repo(
         raise OtherRepo(data["repo"], repo)
 
 
+def enabled_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows that runs may review. The operator can disable one to keep it,
+    with its history, but have it skipped."""
+    return [row for row in rows if not row.get("disabled")]
+
+
 def choose_rows(rows: list[dict[str, Any]], count: int) -> list[dict[str, str]]:
-    """The ``count`` rows reviewed longest ago; ``sorted`` keeps list order for
-    ties, so of the rows never swept the highest goes first."""
-    oldest = sorted(rows, key=lambda row: str(row.get("last_swept") or ""))
+    """The ``count`` enabled rows reviewed longest ago; ``sorted`` keeps list order
+    for ties, so of the rows never swept the highest goes first."""
+    oldest = sorted(enabled_rows(rows), key=lambda row: str(row.get("last_swept") or ""))
     return [{"kind": r["kind"], "name": r["name"], "note": r.get("note") or ""}
             for r in oldest[:count]]
 
@@ -383,6 +398,10 @@ def edit_inventory(
         target |= wanted
         if "note" in raw:
             target["note"] = str(raw["note"] or "").strip()
+        if "disabled" in raw:
+            target.pop("disabled", None)
+            if raw["disabled"]:
+                target["disabled"] = True
     present = {_key(r) for r in current}
     _write_json(_dir(tasks_root, tasks_rel) / "inventory.json", {
         **data, "rows": current,
@@ -587,16 +606,22 @@ def limit_reason(tasks_root: Path, tasks_rel: str = "main") -> str | None:
     """Why no run may be created now, or None."""
     count = open_work(tasks_root, tasks_rel)
     total = count["findings"] + count["queued"]
-    if total < read_settings(tasks_root, tasks_rel).max_open:
-        return None
-    return (
-        f"Waiting: {total} open ({count['findings']} in FINDINGS, "
-        f"{count['queued']} in Up Next)"
-    )
+    if total >= read_settings(tasks_root, tasks_rel).max_open:
+        return (
+            f"Waiting: {total} open ({count['findings']} in FINDINGS, "
+            f"{count['queued']} in Up Next)"
+        )
+    try:
+        rows = inventory(tasks_root, tasks_rel)["rows"]
+    except DamagedFile:
+        return None  # the run is created, and held with the reason
+    if rows and not enabled_rows(rows):
+        return f"Waiting: {AllDisabled.PREFIX}"
+    return None
 
 
 def fire(tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime) -> str | None:
-    """:func:`schedules.fire`, held back by the limit on open work. A run that is
+    """:func:`schedules.fire`, held back by :func:`limit_reason`. A run that is
     already in the queue is still recorded, which is all fire() does then."""
     if (
         limit_reason(tasks_root, tasks_rel) is not None
@@ -677,6 +702,8 @@ def work_block(
     settings = read_settings(tasks_root, tasks_rel)
     held = inventory(tasks_root, tasks_rel)
     rows = [] if survey else choose_rows(held["rows"], settings.areas_per_run)
+    if held["rows"] and not rows and not survey:
+        raise AllDisabled  # disabled since the run was queued; not a survey
     thermo = bool(rows) and settings.thermo and bool(thermo_text)
     return {
         "rows": rows,
@@ -864,15 +891,21 @@ def _update_rows(
         elif not sweep.split:
             out.append({**row, **done, "note": sweep.note})
         else:
+            # A row disabled during the run stays so in its parts.
+            kept = {"disabled": True} if row.get("disabled") else {}
             out += (
-                {**part, **done, "note": sweep.note} if reviewed else _new_row(part)
+                {**part, **done, "note": sweep.note, **kept} if reviewed
+                else {**_new_row(part), **kept}
                 for part, reviewed in sweep.split
             )
     gone = {_key(r) for r in removed}
     out += (_new_row(r) for r in report.add if _key(r) not in gone)
+    # A split may name a row the operator has disabled; that row wins.
+    held = {_key(r): r for r in rows
+            if r.get("disabled") and _key(r) not in swept and _key(r) not in retired}
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for row in out:
-        unique.setdefault(_key(row), row)
+        unique.setdefault(_key(row), held.get(_key(row), row))
     return list(unique.values())
 
 

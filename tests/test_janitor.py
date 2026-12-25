@@ -181,6 +181,58 @@ def test_editing_rows_keeps_history_and_rows_added_meanwhile(root: Path) -> None
         set_rows(root, {"kind": "file", "name": "x"})
 
 
+def test_a_disabled_row_is_kept_and_skipped_until_enabled(root: Path) -> None:
+    def disable(row: dict[str, str], value: bool) -> None:
+        janitor.edit_inventory(
+            root, REL, rows=[{**row, "disabled": value, "was": row}], removed=[])
+
+    def chosen() -> list[str]:
+        return [r["name"] for r in janitor.choose_rows(janitor.inventory(root, REL)["rows"], 5)]
+
+    turn_on(root)
+    set_rows(root, AREA, CONCEPT)
+    record(root, rows=[swept(AREA)])
+    before = janitor.inventory(root, REL)["rows"]
+    disable(AREA, True)
+    assert chosen() == [CONCEPT["name"]]
+    # Neither another run nor an edit of the row enables it.
+    record(root, run="r2", rows=[swept(CONCEPT)], add=[AREA])
+    renamed = {"kind": "area", "name": "src/pay"}
+    janitor.edit_inventory(root, REL, rows=[{**renamed, "was": AREA}], removed=[])
+    assert chosen() == [CONCEPT["name"]]
+    disable(renamed, False)
+    row = janitor.inventory(root, REL)["rows"][0]
+    assert row == {**before[0], **renamed}
+
+
+def test_a_row_disabled_during_its_run_stays_disabled(root: Path) -> None:
+    turn_on(root)
+    set_rows(root, AREA)
+    report = janitor.check_report({"rows": [swept(AREA, reviewed="part", split=[
+        {"kind": "area", "name": "src/billing/tax", "reviewed": True},
+        {"kind": "area", "name": "src/billing/refunds"},
+    ])]}, BLOCK)
+    set_rows(root, {**AREA, "disabled": True, "was": AREA})
+    janitor.record(
+        root, REL, run_id="r1", task="_janitor-1", block=BLOCK, report=report, now=NOW)
+    rows = janitor.inventory(root, REL)["rows"]
+    assert [(r["name"], r["disabled"]) for r in rows] == [
+        ("src/billing/tax", True), ("src/billing/refunds", True),
+    ]
+
+
+def test_splitting_another_row_does_not_enable_a_disabled_one(root: Path) -> None:
+    turn_on(root)
+    whole = {"kind": "area", "name": "src"}
+    set_rows(root, whole, {**AREA, "disabled": True, "note": "Later."})
+    record(root, rows=[swept(whole, reviewed="part", split=[
+        {**AREA, "reviewed": True}, {"kind": "area", "name": "src/pay"},
+    ])])
+    billing, pay = janitor.inventory(root, REL)["rows"]
+    assert billing["disabled"] and billing["note"] == "Later." and not billing["last_swept"]
+    assert pay["name"] == "src/pay" and "disabled" not in pay
+
+
 def test_a_damaged_inventory_is_not_overwritten(root: Path) -> None:
     turn_on(root)
     path = root / REL / "janitor" / "inventory.json"

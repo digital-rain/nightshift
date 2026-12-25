@@ -359,8 +359,9 @@ function janitorFacts({ data, queue }) {
 
 // "29 areas, 4 runs a day: a full pass takes about 7 days".
 function janitorPace({ inventory, pace }) {
-  const areas = inventory.rows.length;
-  if (!areas) return "No inventory yet: Discover, or the first run, fills it";
+  if (!inventory.rows.length) return "No inventory yet: Discover, or the first run, fills it";
+  const areas = enabledRows(inventory).length;
+  if (!areas) return "Every row of the inventory is disabled";
   if (!pace) return `${areas} areas`;
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const tidy = (n) => Number(n.toFixed(1));
@@ -371,6 +372,11 @@ function janitorPace({ inventory, pace }) {
 }
 
 // ----- the inventory -------------------------------------------------------
+
+// The rows that runs may review.
+function enabledRows({ rows }) {
+  return rows.filter((r) => !r.disabled);
+}
 
 function janitorInventory(page) {
   const { rows } = page.data.inventory;
@@ -393,13 +399,16 @@ function janitorInventory(page) {
 }
 
 // "Inventory (30) · 15 sessions for a full pass, about 15 days", from the saved
-// settings and schedule.
+// settings and schedule. Disabled rows are counted apart: "Inventory (30, 2 disabled)".
 function inventoryTitle({ inventory, settings, pace }) {
-  const areas = inventory.rows.length;
-  if (!areas) return "Inventory (0)";
+  const total = inventory.rows.length;
+  const areas = enabledRows(inventory).length;
+  const off = total - areas;
+  const title = `Inventory (${total}${off ? `, ${off} disabled` : ""})`;
+  if (!areas) return title;
   const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const time = pace ? `, about ${count(Math.max(1, Math.round(pace.days)), "day")}` : "";
-  return `Inventory (${areas}) · ${count(Math.ceil(areas / settings.areas_per_run), "session")} for a full pass${time}`;
+  return `${title} · ${count(Math.ceil(areas / settings.areas_per_run), "session")} for a full pass${time}`;
 }
 
 // Discover asks an agent to list what is worth reviewing. It only adds rows.
@@ -438,7 +447,7 @@ function reviewedWhen(iso) {
 
 function inventoryRow(page, row) {
   const el = document.createElement("div");
-  el.className = "inventory-row";
+  el.className = row.disabled ? "inventory-row disabled" : "inventory-row";
   const main = document.createElement("div");
   main.className = "schedule-main";
   const name = document.createElement("div");
@@ -449,6 +458,7 @@ function inventoryRow(page, row) {
   title.textContent = ` • ${row.name} `;
   name.append(when, title, smallBadge(row.kind, row.kind === "area"
     ? "A path whose code and tests are reviewed" : "An idea that may have several implementations"));
+  if (row.disabled) name.append(" ", smallBadge("disabled", "Kept, but not reviewed until you enable it"));
   main.append(name);
   if (row.note) {
     const detail = document.createElement("div");
@@ -458,6 +468,10 @@ function inventoryRow(page, row) {
   }
   el.append(
     main,
+    janitorButton(row.disabled ? "Enable" : "Disable", () => janitorAct(page, () =>
+      sendJanitor(page.queue, "PUT", "/inventory", { rows: [{
+        kind: row.kind, name: row.name, disabled: !row.disabled, was: { kind: row.kind, name: row.name },
+      }] })), "link-btn"),
     janitorButton("Edit", () => {
       page.edit = { kind: row.kind, name: row.name, note: row.note, was: { kind: row.kind, name: row.name } };
       paintJanitor(page);

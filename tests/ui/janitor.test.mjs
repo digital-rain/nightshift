@@ -247,6 +247,26 @@ test("an inventory row leads with when it was last reviewed", async () => {
   assert.match(never, /^not reviewed +• src\/never/);
 });
 
+test("a row can be disabled and enabled, and a disabled one is not counted", async () => {
+  const inventory = rows(3);
+  inventory.rows[1].disabled = true;
+  const h = await open(janitorState({ inventory, pace: { runs_per_day: 1, days: 2 } }));
+  assert.match(textOf(h.section), /Inventory \(3, 1 disabled\) · 2 sessions for a full pass, about 2 days/);
+  assert.match(textOf(h.section), /2 areas, 1 run a day/);
+  const row = (i) => all(h.section).filter((n) => /^inventory-row/.test(n.className))[i];
+  const sent = (name, disabled) => ["PUT", "/api/janitor/inventory?queue=side",
+    { rows: [{ kind: "area", name, disabled, was: { kind: "area", name } }] }];
+  assert.match(row(1).className, /disabled/);
+  await button(row(1), "Enable").on.click();
+  await button(row(0), "Disable").on.click();
+  assert.deepEqual(h.calls, [sent("src/1", false), sent("src/0", true)]);
+
+  inventory.rows.forEach((r) => { r.disabled = true; });
+  const none = textOf((await open(janitorState({ inventory, pace: { runs_per_day: 1, days: 0 } }))).section);
+  assert.match(none, /Every row of the inventory is disabled/);
+  assert.match(none, /Inventory \(3, 3 disabled\)(?! ·)/);
+});
+
 test("Discover works while the Janitor is off, and waits for an open run", async () => {
   const h = await open(janitorState({ on: false }));
   await button(h.section, "Discover").on.click();

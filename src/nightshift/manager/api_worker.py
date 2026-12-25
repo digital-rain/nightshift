@@ -446,9 +446,9 @@ def register_worker_api(
                     blocked_reason=exc.reason,
                 )
             return None
-        except (janitor.DamagedFile, janitor.OtherRepo) as exc:
-            # A damaged janitor file, or rows that describe another repo: nothing
-            # can be reviewed until the operator settles it.
+        except (janitor.DamagedFile, janitor.OtherRepo, janitor.AllDisabled) as exc:
+            # A damaged janitor file, rows that describe another repo, or no
+            # enabled row: nothing can be reviewed until the operator settles it.
             with contextlib.suppress(Exception):
                 await store.set_task_state(
                     queue, task, TaskHoldKind.BLOCKED, blocked_reason=str(exc),

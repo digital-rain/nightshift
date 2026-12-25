@@ -42,7 +42,8 @@ class JanitorResume(BaseModel):
 
 
 class InventoryUpdate(BaseModel):
-    # Each {kind, name, note?, was?: {kind, name}}; ``was`` is the row edited.
+    # Each {kind, name, note?, disabled?, was?: {kind, name}}; ``was`` is the row
+    # edited.
     rows: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
 
@@ -115,7 +116,7 @@ def register_janitor_api(
         pace = None
         if not (timing and timing["error"]):
             daily = janitor.runs_per_day(schedules.parse_rule(rule_text))
-            runs = -(-len(inventory["rows"]) // settings.areas_per_run)
+            runs = -(-len(janitor.enabled_rows(inventory["rows"])) // settings.areas_per_run)
             pace = {"runs_per_day": daily, "days": runs / daily}
         return {
             "on": _is_on(timing),
@@ -184,9 +185,8 @@ def register_janitor_api(
                     return refused
                 # A run that waited for this answer can go now, whichever repo
                 # the playlist had when it was held.
-                await _schedules.release(
-                    target, janitor.JANITOR_ID, janitor.OtherRepo.PREFIX
-                )
+                for held in (janitor.OtherRepo, janitor.AllDisabled):
+                    await _schedules.release(target, janitor.JANITOR_ID, held.PREFIX)
             else:
                 await _schedules.write(target, message, job)
         except janitor.DamagedFile:
@@ -295,6 +295,10 @@ def register_janitor_api(
                 lambda rel: janitor.edit_inventory(
                     tasks_root, rel, rows=body.rows, removed=body.removed
                 ),
+            )
+            # A run that waited for a row to review; held again if there is none.
+            await _schedules.release(
+                target, janitor.JANITOR_ID, janitor.AllDisabled.PREFIX
             )
         except ValueError as exc:
             return _error(str(exc))
