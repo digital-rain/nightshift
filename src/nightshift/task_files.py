@@ -798,6 +798,8 @@ def read_task(
 # (``repo: None``) falls the task back to the queue's default ``repo``.
 _EDITABLE_META_KEYS = {
     "disabled",
+    # Set on a promoted Janitor finding; enabling the task clears it.
+    "needs_decision",
     "quarantined",
     "quarantine_reason",
     "failed",

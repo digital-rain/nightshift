@@ -714,6 +714,8 @@ def register_operator_api(
             await _emit("queue_changed", queue=target, task=task)
             return JSONResponse({"kind": "schedule", "id": schedule_id})
         if "disabled" in changes and not changes.get("disabled"):
+            # Enabling a promoted finding confirms that its question is answered.
+            changes["needs_decision"] = None
             try:
                 current = read_task(tasks_root, task, target_rel)
                 if current.get("failed"):

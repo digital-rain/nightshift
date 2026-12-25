@@ -465,12 +465,20 @@ def read_finding(tasks_root: Path, tasks_rel: str, name: str) -> dict[str, Any]:
 
 
 def edit_finding(
-    tasks_root: Path, tasks_rel: str, name: str, *, title: str, body: str
+    tasks_root: Path, tasks_rel: str, name: str, *, title: str | None = None,
+    body: str | None = None, needs_decision: bool | None = None,
 ) -> None:
+    """Change what is given. ``needs_decision=False`` says the operator has
+    answered the brief's question, so the finding promotes like any other."""
     path = _finding_path(tasks_root, tasks_rel, name)
-    path.write_text(
-        rewrite_brief(path.read_text(errors="replace"), {"title": title, "body": body})
-    )
+    changes: dict[str, object | None] = {}
+    if title is not None:
+        changes["title"] = title
+    if body is not None:
+        changes["body"] = body
+    if needs_decision is not None:
+        changes["needs_decision"] = True if needs_decision else None
+    path.write_text(rewrite_brief(path.read_text(errors="replace"), changes))
 
 
 def reorder_findings(tasks_root: Path, tasks_rel: str, names: list[str]) -> None:

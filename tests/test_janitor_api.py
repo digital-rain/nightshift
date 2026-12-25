@@ -219,6 +219,39 @@ def test_turning_auto_promote_on_promotes_what_waits(workspace: Path) -> None:
         assert disabled == {"one": False, "two": False, "a": False, "b": True}
 
 
+def test_a_decided_finding_promotes_ready_to_run(workspace: Path) -> None:
+    ask = "needs_decision: true\n"
+    with client_for(workspace, Clock()) as client:
+        put(client)
+        find(workspace, brief("A", ask), brief("B", ask))
+
+        def tagged() -> dict[str, bool]:
+            rows = get(client, "/api/findings")["findings"]
+            return {f["name"]: f["needs_decision"] for f in rows}
+
+        # Editing the text alone answers nothing.
+        edit = {"title": "A", "body": "Keep both."}
+        assert client.put("/api/findings/a?queue=", json=edit).status_code == 200
+        assert tagged() == {"a": True, "b": True}
+        client.put("/api/findings/a?queue=", json={"needs_decision": False})
+        assert tagged() == {"a": False, "b": True}
+        assert get(client, "/api/findings/a")["body"].strip() == "Keep both."
+
+        client.post("/api/findings/promote?queue=", json={"names": ["a", "b"]})
+
+        def task(name: str) -> tuple[bool, bool]:
+            rows = client.get("/api/queue?queue=").json()
+            row = next(t for t in rows if t["task"] == name)
+            return row["disabled"], row["needs_decision"]
+
+        assert task("a") == (False, False)
+        assert task("b") == (True, True)
+        client.patch("/api/tasks/b?queue=", json={"notes": "n"})
+        assert task("b") == (True, True)
+        client.patch("/api/tasks/b?queue=", json={"disabled": False})
+        assert task("b") == (False, False), "enabling it is the confirmation"
+
+
 def test_a_promoted_finding_runs_as_an_ordinary_task(tmp_path: Path) -> None:
     workspace = build_workspace(tmp_path, tasks={})
     with client_for(workspace, Clock()) as client:

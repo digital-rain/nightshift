@@ -56,8 +56,11 @@ class FindingPromotion(FindingNames):
 
 
 class FindingUpdate(BaseModel):
-    title: str
-    body: str
+    """Only the fields sent are changed."""
+
+    title: str | None = None
+    body: str | None = None
+    needs_decision: bool | None = None
 
 
 _NOT_SETTINGS = {"on", "schedule", "timezone", "new_inventory", "delete_failed_run"}
@@ -377,13 +380,13 @@ def register_janitor_api(
     async def put_finding(
         name: str, body: FindingUpdate, queue: str | None = None
     ) -> JSONResponse:
-        if not body.title.strip():
+        if body.title is not None and not body.title.strip():
             return _error("a finding needs a title")
         try:
             await _schedules.write(
                 _resolve_queue(queue), f"nightshift: edit finding {name}",
                 lambda rel: janitor.edit_finding(
-                    tasks_root, rel, name, title=body.title, body=body.body
+                    tasks_root, rel, name, **body.model_dump()
                 ),
             )
         except FileNotFoundError:

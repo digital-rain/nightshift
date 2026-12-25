@@ -172,7 +172,7 @@ function smallBadge(text, title, cls = "") {
 
 function decisionBadge() {
   return smallBadge("Needs decision",
-    "The brief asks a question. Answer it there, then enable the task.", "schedule-attention");
+    "The brief asks a question. Answer it there, then mark it as decided.", "schedule-attention");
 }
 
 function thermoBadge() {
@@ -239,8 +239,13 @@ function findingRow(item) {
 function openFindingMenu(anchor, item) {
   const targets = findingTargets();
   const suffix = targets.length > 1 ? ` (${targets.length})` : "";
+  const open = state.findings.findings
+    .filter((f) => f.needs_decision && targets.includes(f.name)).map((f) => f.name);
   openActionMenu(anchor, [
     ["Open", () => openFinding(item.name)],
+    ...(open.length
+      ? [[`Mark as decided${open.length > 1 ? ` (${open.length})` : ""}`, () => markDecided(open)]]
+      : []),
     [`Promote${suffix}`, () => promoteFindings(targets)],
     [`Remove${suffix}`, () => removeFindings(targets)],
   ]);
@@ -254,6 +259,17 @@ async function promoteFindings(names, { before = null, queue = state.activePlayl
   if (!ok) alert((data && data.error) || "could not promote");
   await loadQueue();
   return ok;
+}
+
+// The brief's question is answered: drop the tag, so it promotes ready to run.
+async function markDecided(names, queue = state.activePlaylist) {
+  for (const name of names) {
+    const { ok, data } = await sendJSON(
+      `/api/findings/${encodeURIComponent(name)}${namedQueue(queue)}`, "PUT",
+      { needs_decision: false });
+    if (!ok) { alert((data && data.error) || "could not mark as decided"); break; }
+  }
+  await loadQueue();
 }
 
 async function removeFindings(names, queue = state.activePlaylist) {
@@ -358,6 +374,28 @@ function openFinding(name, queue = state.activePlaylist) {
   setView("detail");
 }
 
+// Decision — Needs decision | Decided, for a finding whose brief asks a question.
+// Applied by Save or Promote, like the other fields on the page.
+function decisionField(onChange) {
+  const wrap = document.createElement("div");
+  let undecided = true;
+  const draw = () => {
+    wrap.innerHTML = "";
+    const set = (value) => () => { undecided = value; onChange(value); };
+    const note = document.createElement("div");
+    note.className = "ctl-note";
+    note.textContent = undecided
+      ? "The brief asks a question. Answer it there, then choose Decided. Until then it is promoted disabled."
+      : "It will be promoted ready to run.";
+    wrap.append(labeledSegment("Decision", "Decision", false, draw, [
+      ["Needs decision", () => undecided, set(true)],
+      ["Decided", () => !undecided, set(false)],
+    ]), note);
+  };
+  draw();
+  return wrap;
+}
+
 async function renderFindingDetail() {
   const open = state.detailFinding;
   const url = `/api/findings/${encodeURIComponent(open.name)}${namedQueue(open.queue)}`;
@@ -381,11 +419,10 @@ async function renderFindingDetail() {
     ["Found", formatWhen(meta.found_at)],
     ["Where", meta.locations || "—"],
   ];
-  if (meta.needs_decision) {
-    pairs.push(["Decision", "The brief asks a question. It is promoted disabled; answer it there, then enable it."]);
-  }
+  body.append(metaGrid(pairs));
+  let undecided = !!meta.needs_decision;
+  if (undecided) body.append(decisionField((value) => { undecided = value; }));
   body.append(
-    metaGrid(pairs),
     playlistInfoField("Title", brief.title, "finding-title"),
     markdownField("Brief", brief.body, "finding-body", { rows: 16 }),
   );
@@ -396,8 +433,10 @@ async function renderFindingDetail() {
   const save = async () => {
     const title = $("finding-title").value;
     const text = $("finding-body").value;
-    if (title === brief.title && text === brief.body) return true;
-    const { ok, data } = await sendJSON(url, "PUT", { title, body: text });
+    const decided = !!meta.needs_decision && !undecided;
+    if (title === brief.title && text === brief.body && !decided) return true;
+    const { ok, data } = await sendJSON(url, "PUT",
+      { title, body: text, ...(decided ? { needs_decision: false } : {}) });
     if (!ok) {
       err.textContent = (data && data.error) || "could not save the finding";
       err.hidden = false;

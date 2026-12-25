@@ -65,11 +65,14 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
     activatePlaylist: async (name, view) => { state.activePlaylist = name; state.view = view; },
     openTaskDetail: async () => { state.view = "detail"; state.detailReturn = "now"; },
     expando: () => { const panel = new Node(); return { panel, body: panel }; },
+    openActionMenu: (_a, entries) => { state.menu = entries; },
+    labeledSegment: (_l, _a, _k, redraw, options) =>
+      Object.assign(new Node(), { pick: (t) => { options.find(([x]) => x === t)[2](true); redraw(); } }),
     metaGrid: (pairs) => Object.assign(new Node(), { textContent: pairs.flat().join(" ") }),
   };
   const api = new Function(...Object.keys(globals), "dragTask", `${ui("findings.js")}
     return { namedQueue, renderFindings, syncFold, toggleFold, selectFinding, findingTargets, findingsKeydown,
-      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn };`)(...Object.values(globals), null);
+      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn, openFindingMenu, decisionField };`)(...Object.values(globals), null);
   return { $, state, api, calls, asked, alerts, store };
 }
 
@@ -97,6 +100,29 @@ test("rows show New and Needs decision", () => {
   assert.match(a, /Needs decision/);
   assert.doesNotMatch(b, /New|Needs decision/);
   assert.equal(h.$("findings-count").textContent, "(2)");
+});
+
+test("the row menu marks the selected open questions as decided", async () => {
+  const h = harness(["a", "b"]);
+  h.state.findings.findings.push(finding("c", { needs_decision: true }));
+  const labels = () => h.state.menu.map(([label]) => label);
+  h.api.selectFinding("a");
+  h.api.openFindingMenu({}, h.state.findings.findings[0]);
+  assert.deepEqual(labels(), ["Open", "Promote", "Remove"]);
+  h.api.selectFinding("c", { extend: true });
+  h.api.openFindingMenu({}, h.state.findings.findings[2]);
+  await h.state.menu.find(([label]) => label === "Mark as decided")[1]();
+  assert.deepEqual(h.calls, [["/api/findings/c?queue=", "PUT", { needs_decision: false }]]);
+});
+
+test("the finding page's Decision control can be set and unset", () => {
+  const seen = [];
+  const field = harness([]).api.decisionField((v) => seen.push(v));
+  assert.match(textOf(field), /promoted disabled/);
+  field.children[0].pick("Decided");
+  assert.match(textOf(field), /ready to run/);
+  field.children[0].pick("Needs decision");
+  assert.deepEqual(seen, [false, true]);
 });
 
 test("the buttons act on the selection, or on everything", () => {

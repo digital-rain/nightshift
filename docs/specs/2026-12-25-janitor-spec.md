@@ -288,8 +288,9 @@ With auto-promote on it is empty, because nothing is left unpromoted.
 - In a playlist sorted by priority, both place them by priority.
 
 **Findings that need a decision** are badged "Needs decision".
-However one is promoted, by the operator or by auto-promote, it arrives in Up Next disabled and keeps the badge.
-Enabling it is the operator's confirmation that the question is answered in the brief.
+Once the question is answered in the brief, *Decided* on the finding's page, or *Mark as decided* in its row menu, removes the badge and it promotes like any other finding.
+One promoted before that, by the operator or by auto-promote, arrives in Up Next disabled and keeps the badge.
+Enabling it is then the operator's confirmation that the question is answered, and removes the badge.
 
 **Removing** deletes the finding and remembers its title and locations, so later runs do not report it again.
 *Clear all* does the same for every finding, after a confirmation that states the count.
