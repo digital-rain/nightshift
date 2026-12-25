@@ -136,6 +136,22 @@ async function refreshJanitor() {
   if (JSON.stringify(data) !== JSON.stringify(before)) showJanitor(page, data);
 }
 
+// Back on the page from a run opened here, which may have moved on since: show
+// the current state under the unsaved edits.
+async function reloadJanitor() {
+  const page = janitorPage;
+  if (!page) return;
+  let data;
+  try { data = await getJSON(janitorURL(page.queue)); } catch { return; }
+  if (page !== janitorPage || page.section.contains(document.activeElement)) return;
+  if (JSON.stringify(data) === JSON.stringify(page.data)) return;
+  const { schedule, timezone, ...settings } = janitorChanges(page);
+  const draft = { ...janitorDraft(data), ...settings };
+  if (schedule !== undefined || timezone !== undefined) draft.repeat = page.draft.repeat;
+  Object.assign(page, { data, draft });
+  paintJanitor(page);
+}
+
 // ----- the section ---------------------------------------------------------
 
 function janitorSection(queue) {

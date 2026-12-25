@@ -87,7 +87,7 @@ function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
   };
   const api = new Function(...Object.keys(globals), `${ui("schedules.js")}
     ${ui("janitor.js")}
-    return { janitorSection, janitorPace, saveJanitorDraft, refreshJanitor, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
+    return { janitorSection, janitorPace, saveJanitorDraft, refreshJanitor, reloadJanitor, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
       page: () => janitorPage };`)(...Object.values(globals));
   return { api, shown, calls, asked, alerts, opened };
 }
@@ -254,6 +254,34 @@ test("the rows appear when the run ends, unless something is being edited", asyn
   h.api.page().draft.max_open = 20;
   await h.api.refreshJanitor();
   assert.match(textOf(h.section), /Inventory \(2\)/);
+});
+
+test("coming back to the page shows the current state and keeps unsaved edits", async () => {
+  const h = await open(janitorState());
+  const page = h.api.page();
+  page.draft.max_findings = 7;
+  page.draft.repeat.time = "04:30";
+  page.edit = { kind: "area", name: "src/new", note: "" };
+  const now = janitorState({ open: { findings: 4, queued: 0 } });
+  now.settings.max_open = 50; // saved elsewhere meanwhile
+  h.shown.data = now;
+  await h.api.reloadJanitor();
+  assert.match(textOf(h.section), /Also promotes the 4 findings/);
+  assert.equal(page.edit.name, "src/new");
+  assert.equal(page.draft.max_open, 50);
+  await h.api.saveJanitorDraft();
+  assert.deepEqual(h.calls, [["PUT", "/api/janitor?queue=side", { max_findings: 7, schedule: "daily at 04:30" }]]);
+});
+
+test("coming back without edits takes the saved schedule", async () => {
+  const h = await open(janitorState());
+  const now = janitorState();
+  now.timing.schedule = "daily at 05:00";
+  now.timing.rule.time = "05:00";
+  h.shown.data = now;
+  await h.api.reloadJanitor();
+  assert.equal(await h.api.saveJanitorDraft(), null);
+  assert.deepEqual(h.calls, []);
 });
 
 for (const [name, fn] of tests) {

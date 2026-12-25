@@ -4393,6 +4393,9 @@ function renderPlaylistInfo() {
   const name = state.playlistInfoName;
   const body = $("playlist-info-body");
   if (!name || !body) return;
+  // Back from a page opened here: the fields still hold any unsaved edits, so
+  // only the Janitor's state is fetched again.
+  if (state.playlistInfoData) { reloadJanitor(); return; }
   $("playlist-info-title").textContent = name === LIBRARY_QUEUE ? "Queue info" : "Playlist info";
   const url = name === LIBRARY_QUEUE
     ? "/api/main/info"
