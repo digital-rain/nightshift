@@ -119,6 +119,8 @@ A repo cannot publish a schedule under this id, and creating or renaming one to 
 | Schedule | `schedule`, `timezone` | `daily at 02:00`, manager host's zone | the existing schedule rules |
 | Areas per run | `areas_per_run` | 1 | 1–5 |
 | Findings per run | `max_findings` | 3 | 1–10 |
+| Thermo review (§8) | `thermo` | on | on / off |
+| Thermo findings per run, on top of the others | `max_thermo` | 2 | 1–10 |
 | Auto-promote | `auto_promote` | off | on / off |
 | Priority of promoted tasks | `finding_priority` | not set, as for any new task | the existing priorities |
 | Stop when this many are open | `max_open` | 20 | 1–100 |
@@ -265,6 +267,12 @@ An operator copy in `.nightshift/prompts/` replaces them, as for workflow prompt
 > If you were asked for a survey, review nothing.
 > List what is worth reviewing: each main directory of code as an `area`, and each domain idea that appears in several places as a `concept`.
 > Make each row small enough for one run, and put the riskiest first.
+
+**Thermo review** (added 2026-12-25, operator).
+After the sweep, the same run reviews the same rows again with the two lenses of longitude's `thermo-review` skill: correctness and security, then code quality.
+The skill reviews a branch's changes; this variant, `assets/prompts/janitor-thermo.md`, covers all the code of the row, whatever its age.
+Its findings carry `thermo: true`, have a limit of their own and are badged "Thermo".
+A survey has no thermo review.
 
 ## 9. Findings
 

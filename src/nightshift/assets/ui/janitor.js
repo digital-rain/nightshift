@@ -221,11 +221,18 @@ function paintJanitor(page) {
   schedule.classList.add("repeat-control");
   section.append(schedule);
 
+  section.append(janitorField("Thermo review", labeledSegment("", "Thermo review", false, rerender, [
+    ["Yes", () => draft.thermo, () => { draft.thermo = true; }],
+    ["No", () => !draft.thermo, () => { draft.thermo = false; }],
+  ]), janitorNote(
+    "A second, stricter review of the same areas, for correctness, security and structure. It makes each run longer and costlier.")));
+
   const numbers = document.createElement("div");
   numbers.className = "janitor-numbers";
   numbers.append(
     janitorNumber(page, "areas_per_run", "Areas per run"),
     janitorNumber(page, "max_findings", "Findings per run"),
+    ...(draft.thermo ? [janitorNumber(page, "max_thermo", "Thermo findings per run")] : []),
     janitorNumber(page, "max_open", "Stop when this many are open"),
     janitorField("Priority of promoted tasks", repeatSelect("Priority of promoted tasks",
       [["", "Not set"], ...[0, 1, 2, 3, 4, 5].map((p) => [String(p), `P${p}`])],
@@ -326,7 +333,8 @@ function janitorFacts({ data, queue }) {
       : `Reviewed ${last.rows.map((r) => r.name).join(", ")}`;
     const found = last.survey
       ? (last.added === undefined ? "" : `, ${last.added} row${last.added === 1 ? "" : "s"} added`)
-      : `, ${last.findings} finding${last.findings === 1 ? "" : "s"}`;
+      : `, ${last.findings} finding${last.findings === 1 ? "" : "s"}`
+        + (typeof last.thermo === "number" ? ` (${last.thermo} thermo)` : "");
     frag.append(janitorField("Last run", janitorButton(
       `${what} ${formatWhen(last.at)}${found}`, () => openTaskIn(last.task, queue), "link-btn")));
   }

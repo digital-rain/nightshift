@@ -56,6 +56,7 @@ DEFAULT_RULE = "daily at 02:00"
 LIMITS = {
     "areas_per_run": (1, 1, 5),
     "max_findings": (3, 1, 10),
+    "max_thermo": (2, 1, 10),
     "max_open": (20, 1, 100),
 }
 REPORT_MAX_BYTES = 256 * 1024
@@ -134,7 +135,9 @@ def _free_name(name: str, *directories: Path) -> str:
 class Settings:
     areas_per_run: int
     max_findings: int
+    max_thermo: int
     max_open: int
+    thermo: bool
     auto_promote: bool
     finding_priority: int | None
     instructions: str
@@ -156,6 +159,7 @@ def read_settings(tasks_root: Path, tasks_rel: str = "main") -> Settings:
     priority = _whole(meta.get("finding_priority"))
     return Settings(
         **numbers,
+        thermo=meta.get("thermo") is not False,
         auto_promote=meta.get("auto_promote") is True,
         finding_priority=priority,
         instructions=body.strip(),
@@ -184,6 +188,8 @@ def _checked(changes: dict[str, Any]) -> dict[str, Any]:
             out[key] = value
         elif key == "auto_promote":
             out[key] = True if value else None
+        elif key == "thermo":
+            out[key] = None if value else False  # on unless turned off
         elif key == "finding_priority":
             if value is not None and (
                 _whole(value) is None or not MIN_PRIORITY <= value <= MAX_PRIORITY
@@ -435,6 +441,7 @@ def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
             "title": resolve_title(path.stem, meta),
             "locations": _locations(meta),
             "needs_decision": meta.get("needs_decision") is True,
+            "thermo": meta.get("thermo") is True,
             FOUND_BY: found_by,
             "found_at": str(meta.get("found_at") or ""),
             "new": bool(latest) and found_by == latest,
@@ -653,15 +660,16 @@ def filed_work(tasks_root: Path, repo: str) -> list[dict[str, Any]]:
 
 def work_block(
     tasks_root: Path, tasks_rel: str, repo: str, prompt_text: str,
-    *, survey: bool = False,
+    *, survey: bool = False, thermo_text: str = "",
 ) -> dict[str, Any]:
-    """The janitor part of a run's work order. ``rows`` and ``max_findings`` are
+    """The janitor part of a run's work order. ``rows`` and the two limits are
     also kept on the attempt, because the report is checked against them, and
     ``repo``, because the playlist's may change before the report arrives."""
     check_repo(tasks_root, tasks_rel, repo)
     settings = read_settings(tasks_root, tasks_rel)
     held = inventory(tasks_root, tasks_rel)
     rows = [] if survey else choose_rows(held["rows"], settings.areas_per_run)
+    thermo = bool(rows) and settings.thermo and bool(thermo_text)
     return {
         "rows": rows,
         "survey": not rows,
@@ -670,6 +678,9 @@ def work_block(
         "removed": held["removed"] if not rows else [],
         "rescan": not rows and bool(held["rows"]),
         "max_findings": settings.max_findings,
+        # The second review of the same rows; 0 when it is off.
+        "max_thermo": settings.max_thermo if thermo else 0,
+        "thermo_text": thermo_text if thermo else "",
         "repo": repo,
         "prompt_text": prompt_text,
         "instructions": settings.instructions,
@@ -679,7 +690,9 @@ def work_block(
 
 def persisted_block(block: dict[str, Any]) -> dict[str, Any]:
     """What an attempt remembers of :func:`work_block`."""
-    kept = {key: block[key] for key in ("rows", "survey", "rescan", "max_findings", "repo")}
+    kept = {key: block[key] for key in (
+        "rows", "survey", "rescan", "max_findings", "max_thermo", "repo",
+    )}
     return {"kind": "janitor", **kept}
 
 
@@ -706,6 +719,7 @@ class Finding:
     title: str
     locations: list[str]
     needs_decision: bool
+    thermo: bool
     body: str
 
 
@@ -758,7 +772,10 @@ def _finding(text: object) -> Finding:
         raise ValueError(f"the finding {title!r} needs locations, each as file:line")
     if not body.strip():
         raise ValueError(f"the finding {title!r} has no text")
-    return Finding(title, locations, meta.get("needs_decision") is True, body.strip())
+    return Finding(
+        title, locations, needs_decision=meta.get("needs_decision") is True,
+        thermo=meta.get("thermo") is True, body=body.strip(),
+    )
 
 
 def _list(report: dict[str, Any], key: str) -> list[Any]:
@@ -806,13 +823,17 @@ def check_report(report: object, block: dict[str, Any]) -> Report:
             raise ValueError("the survey returned no rows")
         if items:
             raise ValueError("a survey reports no findings")
-    if len(items) > block["max_findings"]:
-        raise ValueError(
-            f"{len(items)} findings, but the limit is {block['max_findings']}"
-        )
+    found = [_finding(text) for text in items]
+    second = sum(f.thermo for f in found)
+    for count, limit, what in (
+        (len(found) - second, block["max_findings"], "findings"),
+        (second, block.get("max_thermo") or 0, "thermo findings"),
+    ):
+        if count > limit:
+            raise ValueError(f"{count} {what}, but the limit is {limit}")
     return Report(
         commit=str(report.get("commit") or ""), sweeps=list(sweeps.values()),
-        add=add, retire=retire, findings=[_finding(text) for text in items],
+        add=add, retire=retire, findings=found,
     )
 
 
@@ -894,6 +915,7 @@ def record(
         text = rewrite_brief(render_new_brief(finding.title, finding.body), {
             "locations": ", ".join(finding.locations),
             "needs_decision": True if finding.needs_decision else None,
+            "thermo": True if finding.thermo else None,
             FOUND_BY: task,
             "found_at": stamp(now),
         })
@@ -906,6 +928,10 @@ def record(
         "rows": [_row(r) for r in block["rows"]],
         "added": len({_key(r) for r in rows} - {_key(r) for r in data["rows"]}),
         **result,
+        # None when the thermo review was off, so that 0 means it found nothing.
+        "thermo": (
+            sum(f.thermo for f in report.findings) if block.get("max_thermo") else None
+        ),
     }
     index["recorded"] = dict(
         [*recorded.items(), (run_id, result)][-_RECORDED_KEPT:]

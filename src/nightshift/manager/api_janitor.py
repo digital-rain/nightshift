@@ -26,6 +26,8 @@ class JanitorUpdate(BaseModel):
     timezone: str | None = None
     areas_per_run: int | None = None
     max_findings: int | None = None
+    max_thermo: int | None = None
+    thermo: bool | None = None
     max_open: int | None = None
     auto_promote: bool | None = None
     finding_priority: int | None = None

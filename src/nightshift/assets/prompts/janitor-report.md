@@ -39,6 +39,7 @@ The brief.
 
 - `title` and `locations` are required, and each location is `file:line` or `file:line-line`.
 - Leave `needs_decision` out unless the operator must decide something first.
+- Add `thermo: true` to a finding of the thermo review, if this run has one. Its limit is counted separately.
 - Any other key is ignored.
 
 If a row is missing, there are more findings than allowed, or a finding lacks a title or a location, the whole report is refused and the run fails.

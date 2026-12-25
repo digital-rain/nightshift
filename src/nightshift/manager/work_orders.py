@@ -247,6 +247,7 @@ def build_work_order(
             tasks_root, tasks_rel, repo,
             resolve_prompt_text(workspace, "janitor.md") or "",
             survey=meta.get(janitor.SURVEY_KEY) is True,
+            thermo_text=resolve_prompt_text(workspace, "janitor-thermo.md") or "",
         )
 
     # Docs resolution pass (spec §3.1 / plan phase 2). A task with neither

@@ -1018,6 +1018,7 @@ def list_queue(tasks_root: Path, tasks_rel: str = "main") -> list[dict]:
             # Set on a promoted Janitor finding: the run that found it, and
             # whether its brief opens with a question for the operator.
             "found_by": str(meta.get("found_by") or "") or None,
+            "thermo": meta.get("thermo") is True,
             "needs_decision": meta.get("needs_decision") is True,
             # Workflow badge (spec §9): the definition + engine-owned cursor.
             "workflow": str(meta.get("workflow") or "") or None,

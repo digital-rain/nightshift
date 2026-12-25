@@ -2467,6 +2467,7 @@ function queueItemRow(item) {
     li.append(badge);
   }
   if (item.found_by) li.append(smallBadge("found by Janitor", `Found by the run ${item.found_by}`));
+  if (item.thermo) li.append(thermoBadge());
   if (item.needs_decision) li.append(decisionBadge());
   // No "disabled" badge here: the status display carries that state (see
   // `queueRowAside`), and one row shouldn't say it twice.

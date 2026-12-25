@@ -79,7 +79,10 @@ def test_first_switch_on_makes_the_files_and_queues_a_run(root: Path) -> None:
     item = schedules.read_schedule(root, REL, JANITOR_ID)
     assert (item.active, item.rule_text, item.title) == (True, "daily at 02:00", "Janitor")
     assert janitor.inventory(root, REL) == {"repo": "longitude", "rows": [], "removed": []}
-    assert janitor.read_settings(root, REL) == janitor.Settings(1, 3, 20, False, None, "")
+    assert janitor.read_settings(root, REL) == janitor.Settings(
+        areas_per_run=1, max_findings=3, max_thermo=2, max_open=20, thermo=True,
+        auto_promote=False, finding_priority=None, instructions="",
+    )
 
 
 def test_settings_can_be_saved_before_it_is_on(root: Path) -> None:
@@ -440,3 +443,26 @@ def test_at_the_limit_no_run_is_created_and_the_position_stays(found: Path) -> N
         janitor.run_now(found, REL, due)
     janitor.remove(found, REL, ["one"], now=due)
     assert janitor.fire(found, REL, JANITOR_ID, due) == "_janitor-20261225t1100z"
+
+
+# ----- the thermo review ----------------------------------------------------- #
+
+
+def test_thermo_findings_have_their_own_limit(root: Path) -> None:
+    def text(title: str, extra: str = "") -> str:
+        return f"---\ntitle: {title}\nlocations: a.py:1\n{extra}---\n\nText.\n"
+
+    block = {**BLOCK, "max_findings": 1, "max_thermo": 1}
+    row = {**AREA, "reviewed": "all", "note": "n"}
+    both = [text("Plain"), text("Deep", "thermo: true\n")]
+    report = janitor.check_report({"rows": [row], "findings": both}, block)
+    assert [f.thermo for f in report.findings] == [False, True]
+    for findings, reason in (
+        ([*both, text("More")], "2 findings, but the limit is 1"),
+        ([*both, text("More", "thermo: true\n")], "2 thermo findings, but the limit is 1"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            janitor.check_report({"rows": [row], "findings": findings}, block)
+    # Off, or a run dispatched before the thermo review existed.
+    with pytest.raises(ValueError, match="1 thermo findings, but the limit is 0"):
+        janitor.check_report({"rows": [row], "findings": both}, BLOCK)

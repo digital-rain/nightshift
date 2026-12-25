@@ -191,12 +191,19 @@ def build_janitor_prompt(
             asked += f"- {row['kind']} `{row['name']}`"
             asked += f" (last time: {row['note']})\n" if row.get("note") else "\n"
         asked += f"\nReport at most {block['max_findings']} finding(s).\n"
+        if limit := block.get("max_thermo"):
+            asked += (
+                "\nThen do the thermo review of the same rows, described below. "
+                f"Report at most {limit} finding(s) from it, on top of the others, "
+                "each with `thermo: true`.\n"
+            )
     extra = str(block.get("instructions") or "").strip()
     parts = [
         _artifact_header(files) + _docs_header(doc_files)
         + f"The OUTPUT_DIR variable is: {output_dir}\n",
         f"## This run\n\n{asked}",
         str(block["prompt_text"]).strip() + "\n",
+        str(block["thermo_text"]).strip() + "\n" if block.get("max_thermo") else "",
         f"## Extra instructions for this playlist\n\n{extra}\n" if extra else "",
         asset("prompts", "janitor-report.md").read_text(),
     ]

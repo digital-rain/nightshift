@@ -185,6 +185,8 @@ What it finds waits under *FINDINGS* on Up Next, and stays there until you act o
 With *Auto-promote* on, findings go straight to UP NEXT. Those that need a decision from you arrive disabled.
 
 The schedule, the number of areas and findings per run and the inventory are on the same page.
+Each run reviews its areas twice: once for duplication, dead code and weak tests, then a stricter *Thermo review* for correctness, security and structure.
+The second one has its own limit on findings and can be turned off there.
 *Discover* fills the inventory from the repository, also before you turn the Janitor on, so that you can edit it first.
 Use it again when the repository has grown: it adds what is missing and leaves your rows alone.
 The model is *Janitor model* in Settings → Models, and changing it needs a manager restart.

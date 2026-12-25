@@ -36,8 +36,8 @@ const janitorState = (more = {}) => ({
     rule: { mode: "at", time: "02:00", days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], month_day: null },
     next: ["2026-12-26T02:00:00Z"], open_run: null, runs: [],
   },
-  settings: { areas_per_run: 1, max_findings: 3, max_open: 20, auto_promote: false, finding_priority: null, instructions: "" },
-  limits: { areas_per_run: [1, 5], max_findings: [1, 10], max_open: [1, 100] },
+  settings: { areas_per_run: 1, max_findings: 3, max_thermo: 2, max_open: 20, thermo: true, auto_promote: false, finding_priority: null, instructions: "" },
+  limits: { areas_per_run: [1, 5], max_findings: [1, 10], max_thermo: [1, 10], max_open: [1, 100] },
   inventory: { repo: "shop", rows: [] }, pace: null, open: { findings: 0, queued: 0 }, removed: 0, last_run: null,
   ...more,
 });
@@ -204,6 +204,16 @@ test("opening the Janitor's schedule leads to its section on the info page", asy
   assert.equal(section.scrolled, true);
   h.api.openJanitor(null);
   assert.equal(h.opened[1], "__library__");
+});
+
+test("the thermo review has a switch, and its limit shows only when it is on", async () => {
+  const h = await open(janitorState());
+  const field = () => all(h.section).find((n) => n.attrs["aria-label"] === "Thermo findings per run");
+  assert.equal(field().value, 2);
+  h.pick("Thermo review", "No").pick();
+  assert.equal(field(), undefined);
+  await h.api.saveJanitorDraft();
+  assert.deepEqual(h.calls[0][2], { thermo: false });
 });
 
 const rows = (n) => ({ repo: "shop", rows: Array.from({ length: n }, (_, i) => ({ kind: "area", name: `src/${i}`, note: "" })) });

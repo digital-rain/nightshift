@@ -153,6 +153,10 @@ function decisionBadge() {
     "The brief asks a question. Answer it there, then enable the task.", "schedule-attention");
 }
 
+function thermoBadge() {
+  return smallBadge("Thermo", "Found by the second, stricter review");
+}
+
 function findingRow(item) {
   const li = document.createElement("li");
   li.className = "q-item finding-row";
@@ -191,6 +195,7 @@ function findingRow(item) {
   li.append(grip, main);
 
   if (item.new) li.append(smallBadge("New", "From the latest run", "now"));
+  if (item.thermo) li.append(thermoBadge());
   if (item.needs_decision) li.append(decisionBadge());
   const more = document.createElement("button");
   more.type = "button";

@@ -238,14 +238,16 @@ def _janitor_run(block: dict[str, Any]) -> _ReadOnlyRun:
 
     def read(path: Path, commit: str, signal: str | None) -> dict[str, Any]:
         report = {**janitor.read_report(path), "commit": commit}
-        janitor.check_report(report, block)
+        checked = janitor.check_report(report, block)
         shutil.rmtree(path, ignore_errors=True)
         found = len(report["findings"])
+        second = sum(f.thermo for f in checked.findings)
         line = (
             f"survey: {len(report.get('add') or [])} "
             f"{'new ' if block.get('rescan') else ''}rows" if block["survey"]
             else f"reviewed {', '.join(r['name'] for r in block['rows'])}: "
             f"{found} finding{'' if found == 1 else 's'}"
+            + (f" ({second} thermo)" if second else "")
         )
         return {"result_line": line, "janitor": report}
 
