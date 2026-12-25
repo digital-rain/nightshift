@@ -326,6 +326,7 @@ The page has two collapsible sections, UP NEXT and FINDINGS.
 Each run in History links to its findings that still exist and shows the rows it reviewed.
 
 **Playlist info page.**
+It opens from Playlists or from the info button in Up Next's header, and its back arrow returns to the page that opened it.
 A *Janitor* section holds the switch, all the settings in §5, the last and next run, *Run now*, the pace estimate and *Forget removed findings*.
 Beside *Auto-promote* it says "Also promotes the 4 findings waiting now" when there are any.
 If the Janitor paused after a failure, it says so, with a link to the failed run and *Resume*.

@@ -95,6 +95,7 @@ const state = {
   addToTargets: [],      // task ids the Add-to-playlist picker will copy into the chosen queue
   repos: null,           // /api/repos payload (workspace, known repos, per-queue bindings, warnings)
   playlistInfoName: null, // playlist open in the full-area info pane (view "playlist-info")
+  playlistInfoReturn: "playlists", // view the info pane was opened from; back and Save return there
   playlistInfoData: null, // loaded {name, repository, task_count} for the info pane
   blockedTasks: {},      // task id -> {reason, state} for tasks blocked or quarantined by manager
   workflows: {},         // /api/workflows payload: {name: [ordered step ids]}
@@ -477,8 +478,8 @@ function setView(view) {
   let navView = view;
   if (view === "detail") navView = "now";
   else if (view === "stats") navView = "history";
-  // The playlist-info takeover is a sub-view of Playlists — keep that tab lit.
-  else if (view === "playlist-info") navView = "playlists";
+  // The playlist-info takeover is a sub-view of the page that opened it.
+  else if (view === "playlist-info") navView = state.playlistInfoReturn;
   for (const b of document.querySelectorAll("#bottomnav .navbtn")) {
     let on = b.dataset.view === navView;
     if (b.dataset.view === "home") on = state.activePlaylist === null && navView === "now";
@@ -4369,11 +4370,12 @@ async function deletePlaylist(name) {
 // --------------------------------------------------------------------------
 // Exposes two editable string properties of a playlist — its name and its
 // repository (the queue's default-repo binding) — with a bottom Save button.
-// The `<` chevron at the top-left cancels (discards edits, returns to
-// Playlists). Opened from the ⓘ button on a playlist row.
+// The `<` chevron at the top-left cancels (discards edits) and returns to the
+// page that opened it: the ⓘ on a playlist row, or Up Next's own ⓘ.
 
 function openPlaylistInfo(name) {
   if (!name) return;
+  if (state.view !== "playlist-info") state.playlistInfoReturn = state.view;
   state.playlistInfoName = name;
   state.playlistInfoData = null;  // loaded in renderPlaylistInfo
   setView("playlist-info");
@@ -4382,7 +4384,9 @@ function openPlaylistInfo(name) {
 function closePlaylistInfo() {
   state.playlistInfoName = null;
   state.playlistInfoData = null;
-  setView("playlists");
+  setView(state.playlistInfoReturn);
+  // The repository or the Janitor may have changed there.
+  if (state.view === "queue") loadQueue();
 }
 
 function renderPlaylistInfo() {
@@ -7644,6 +7648,7 @@ function wire() {
   }
   document.addEventListener("keydown", onGlobalKeydown);
   $("btn-add").addEventListener("click", openAdd);
+  $("queue-info").addEventListener("click", () => openPlaylistInfo(state.activePlaylist ?? LIBRARY_QUEUE));
   // Queue chrome play/pause: holds and releases the focused queue in place.
   const queuePlayBtn = $("queue-play");
   if (queuePlayBtn) queuePlayBtn.addEventListener("click", toggleQueuePlayPause);

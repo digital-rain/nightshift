@@ -115,13 +115,15 @@
       </section>
 
       <section id="screen-queue" class="screen screen-queue" aria-label="Queue">
-        <!-- Chrome: the active queue's name + the play/pause control and the
-             Add menu, hairline-separated from the UP NEXT list below. The
+        <!-- Chrome: the active queue's name + its info page, the play/pause
+             control and the Add menu, hairline-separated from the UP NEXT list below. The
              transport control sits left of "+ Add" so the queue you are
              looking at can be held and released without leaving the list. -->
         <div class="queue-chrome">
           <h2 id="queue-playlist" class="queue-playlist">Main queue</h2>
           <div class="queue-chrome-actions">
+            <button id="queue-info" type="button" class="ghost-btn"
+                    title="Queue info" aria-label="Queue info">&#9432;</button>
             <button id="queue-play" type="button" class="ghost-btn queue-play"
                     title="Play this queue" aria-label="Play this queue">
               <span class="queue-play-glyph" aria-hidden="true"></span>
@@ -229,7 +231,7 @@
 
       <!-- Full-area playlist-info pane: the same takeover style as the task
            detail view. A `<` chevron at the top-left cancels (discards edits and
-           returns to Playlists); the name + repository fields are saved with the
+           returns to the page that opened it); the name + repository fields are saved with the
            bottom Save button. -->
       <section id="screen-playlist-info" class="screen screen-playlist-info" aria-label="Playlist info">
         <div class="detail-takeover-head">
