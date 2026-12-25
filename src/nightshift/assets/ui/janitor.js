@@ -428,20 +428,34 @@ function inventoryDiscover(page) {
   return row;
 }
 
+// When a row was last reviewed: how long ago if that was today, else the date and time.
+function reviewedWhen(iso) {
+  if (!iso) return "not reviewed";
+  const when = new Date(iso);
+  if (when.toDateString() === new Date(serverNow()).toDateString()) return formatWhen(iso);
+  return when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
 function inventoryRow(page, row) {
   const el = document.createElement("div");
   el.className = "inventory-row";
   const main = document.createElement("div");
   main.className = "schedule-main";
   const name = document.createElement("div");
-  name.textContent = `${row.name} `;
-  name.append(smallBadge(row.kind, row.kind === "area"
+  const when = document.createElement("span");
+  when.className = row.last_swept ? "inventory-when" : "inventory-when never";
+  when.textContent = reviewedWhen(row.last_swept);
+  const title = document.createElement("span");
+  title.textContent = ` • ${row.name} `;
+  name.append(when, title, smallBadge(row.kind, row.kind === "area"
     ? "A path whose code and tests are reviewed" : "An idea that may have several implementations"));
-  const detail = document.createElement("div");
-  detail.className = "schedule-detail";
-  const swept = row.last_swept ? `Reviewed ${formatWhen(row.last_swept)}` : "Never reviewed";
-  detail.textContent = row.note ? `${swept} · ${row.note}` : swept;
-  main.append(name, detail);
+  main.append(name);
+  if (row.note) {
+    const detail = document.createElement("div");
+    detail.className = "schedule-detail";
+    detail.textContent = row.note;
+    main.append(detail);
+  }
   el.append(
     main,
     janitorButton("Edit", () => {

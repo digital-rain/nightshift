@@ -62,6 +62,7 @@ function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
     openTaskIn: (...a) => opened.push(a),
     loadQueue: async () => {},
     formatWhen: () => "2h ago",
+    serverNow: () => new Date(2026, 11, 25, 12, 0).getTime(),
     metaGrid: (pairs) => { const n = new Node(); n.textContent = pairs.flat().join(" "); return n; },
     markdownField: () => new Node(),
     smallBadge: () => new Node(),
@@ -228,6 +229,22 @@ test("the inventory's title says how many sessions a full pass takes", async () 
   assert.match(await title(5, 2, { days: 0.4 }), /Inventory \(5\) · 3 sessions for a full pass, about 1 day/);
   assert.match(await title(2, 5, null), /Inventory \(2\) · 1 session for a full pass/);
   assert.match(await title(0, 1, null), /Inventory \(0\)/);
+});
+
+test("an inventory row leads with when it was last reviewed", async () => {
+  const at = (...local) => new Date(...local).toISOString();
+  const row = (name, last_swept, note = "") => ({ kind: "area", name, note, last_swept });
+  const h = await open(janitorState({ inventory: { repo: "shop", rows: [
+    row("src/today", at(2026, 11, 25, 0, 5), "a note"),
+    row("src/yesterday", at(2026, 11, 24, 23, 55)),
+    row("src/never", ""),
+  ] } }));
+  const [today, yesterday, never] = all(h.section).filter((n) => n.className === "inventory-row").map(textOf);
+  assert.match(today, /^2h ago +• src\/today .*a note/);
+  // Yesterday is a date and a time, even when it was less than 24 hours ago.
+  assert.match(yesterday, /^(?=.*24)(?=.*55).* • src\/yesterday/);
+  assert.doesNotMatch(yesterday, /ago/);
+  assert.match(never, /^not reviewed +• src\/never/);
 });
 
 test("Discover works while the Janitor is off, and waits for an open run", async () => {
