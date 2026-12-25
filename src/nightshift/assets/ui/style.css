@@ -285,7 +285,7 @@ button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px
 .janitor-section .ctl-note { margin: 0; }
 .janitor-section .settings-row { align-items: center; }
 .janitor-section .ghost-btn { align-self: flex-start; }
-.janitor-numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.janitor-numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; align-items: end; }
 .janitor-failure .ctl-note { color: var(--warn); }
 .janitor-question { padding: 10px 12px; border: 1px solid var(--warn); border-radius: 8px; }
 .janitor-question .settings-row { margin-top: 10px; }
