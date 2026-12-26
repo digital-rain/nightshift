@@ -1047,6 +1047,39 @@ def test_environment_failure_is_neutral_to_the_task_and_cools_the_worker() -> No
         }
 
 
+def _worktree_failure(before: int, **retry: int) -> Transition:
+    out = _outcome(
+        RunStatus.ERROR, result_line="worktree setup failed",
+        failure_kind=FailureKind.WORKTREE_FAILED,
+        failure_reason="git worktree add x failed (exit 128):\nfatal: invalid reference: abc",
+    )
+    t = on_submit(REF, out, SubmitPolicy(
+        retry=RetryPolicy(**{"quarantine_after": 2, **retry}),
+        same_worktree_failures=before,
+    ))
+    assert isinstance(t, Transition)
+    return t
+
+
+def test_same_worktree_failure_quarantines_at_the_limit() -> None:
+    assert _worktree_failure(1).effects.frontmatter == ()
+    t = _worktree_failure(2)
+    (flag,) = t.effects.frontmatter
+    assert flag.key == "quarantined"
+    assert "3 consecutive" in flag.reason
+    assert "fatal: invalid reference: abc" in flag.reason
+    assert "\n" not in flag.reason
+    assert _kinds(t) == ["task_quarantined", "task_result"]
+    assert t.response["quarantined"] is True
+    # The box still cools down, and the task's own counter is untouched.
+    assert t.effects.worker_cooldown is True
+    assert t.effects.progress is Progress.NONE
+
+
+def test_same_worktree_failure_limit_is_off_without_quarantine() -> None:
+    assert _worktree_failure(50, quarantine_after=0).effects.frontmatter == ()
+
+
 def test_task_failures_do_not_cool_the_worker() -> None:
     t = on_submit(REF, _outcome(RunStatus.ERROR), SubmitPolicy())
     assert isinstance(t, Transition)

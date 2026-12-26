@@ -25,6 +25,34 @@ def rev_parse(repo_root: Path, ref: str) -> str | None:
     return GitRunner(repo_root).out("rev-parse", ref)
 
 
+def commit_sha(repo_root: Path, ref: str) -> str | None:
+    """``ref`` resolved to a commit that exists in this clone, else ``None``.
+
+    :func:`rev_parse` is no existence check: git echoes any full-length SHA
+    back with exit 0, whether or not the object is there."""
+    return GitRunner(repo_root).out(
+        "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"
+    )
+
+
+def published_base(repo_root: Path, remote: str) -> str | None:
+    """The newest commit of canonical ``main`` that ``<remote>/main`` also has,
+    per the remote-tracking ref (no fetch here).
+
+    A worker on another box can only fetch what was pushed, so unpushed commits
+    on local ``main`` must not be its base. The merge base, not the remote tip:
+    a branch cut from upstream commits that local ``main`` lacks would carry
+    them into its squash. Falls back to local ``main`` when there is no
+    tracking ref or no shared history."""
+    head = main_sha(repo_root)
+    if head is None:
+        return None
+    shared = GitRunner(repo_root).out(
+        "merge-base", head, f"refs/remotes/{remote}/main"
+    )
+    return shared or head
+
+
 def is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
     """True when ``ancestor`` is reachable from ``descendant`` (inclusive)."""
     return GitRunner(repo_root).run("merge-base", "--is-ancestor", ancestor, descendant).ok

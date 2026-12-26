@@ -47,6 +47,7 @@ from nightshift import playlists as playlists_mod
 from nightshift.config.manager import ManagerConfig
 from nightshift.events import new_run_id
 from nightshift.git.executor import ExecutorPool
+from nightshift.git.refs import published_base
 from nightshift.git.squash import compute_code_loc
 from nightshift.git.store import commit_tasks
 from nightshift.git.sync import SyncThrottle, sync_main_locked
@@ -367,6 +368,25 @@ def register_worker_api(
         meta = split_frontmatter(text)[0]
         return is_failed(meta)
 
+    async def _same_worktree_failures(
+        queue: str | None, run_id: str, body: SubmitBody
+    ) -> int:
+        """How many attempts of this task just before ``run_id`` failed with the
+        same ``worktree_failed`` error as ``body``."""
+        if body.failure_kind is not FailureKind.WORKTREE_FAILED:
+            return 0
+        count = 0
+        for past in await _store().list_attempts(queue=queue or ""):
+            if past["task"] != body.task or past["id"] == run_id:
+                continue
+            if (
+                past.get("failure_kind") != FailureKind.WORKTREE_FAILED
+                or past.get("failure_reason") != body.failure_reason
+            ):
+                break
+            count += 1
+        return count
+
     # ----- worker auth (optional shared secret) ---------------------------- #
 
     def _require_secret(x_nightshift_secret: str | None = Header(default=None)) -> None:
@@ -435,6 +455,13 @@ def register_worker_api(
                 run_id, run_id, base_ref, cfg,
                 workflow_defs=app.state.workflows,
             )
+            # A worker elsewhere can only fetch pushed commits. The attempt row
+            # keeps local main: adoption compares against it, and an older base
+            # there would make unpushed commits look like the agent's own land.
+            if repo and d_mode.is_remote and cfg.rendezvous_remote:
+                order["base_ref"] = published_base(
+                    workspace / repo, cfg.rendezvous_remote
+                )
         except DocsBlocked as exc:
             # Authoring/environment error resolving ``docs:``/``attachments:``
             # (spec §7): hold the task with the operator-facing reason and
@@ -947,6 +974,9 @@ def register_worker_api(
             ),
             attempts_without_progress=(
                 int(task_row["attempts_without_progress"]) if task_row else 0
+            ),
+            same_worktree_failures=await _same_worktree_failures(
+                queue, run_id, body
             ),
             was_retry=_task_is_failed_in_frontmatter(queue, body.task),
             watch_armed=_failure_state(label).watch_armed,

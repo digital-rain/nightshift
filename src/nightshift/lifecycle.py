@@ -374,6 +374,10 @@ class RetryPolicy:
     quarantine_after: int = 0
     immediate_quarantine: bool = False
     backoff: Backoff = Backoff()
+    # A worktree that cannot be cut is retried elsewhere, but the same error
+    # this many times in a row will not fix itself: quarantine the task.
+    # Off when ``quarantine_after`` is 0.
+    worktree_repeat_limit: int = 3
 
     def on_failure(self, kind: FailureKind) -> RetryAction:
         match kind:
@@ -453,6 +457,9 @@ class SubmitPolicy:
 
     retry: RetryPolicy = RetryPolicy()
     attempts_without_progress: int = 0
+    # Consecutive earlier attempts of this task that failed with the very same
+    # ``worktree_failed`` error as this outcome (0 for any other outcome).
+    same_worktree_failures: int = 0
     was_retry: bool = False               # task was `failed: true` in frontmatter
     watch_armed: bool = False             # phase-A two-in-a-row watch state
     queue_paused: bool = False            # queue already paused (any reason)

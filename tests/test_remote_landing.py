@@ -30,7 +30,7 @@ from _workspace import (
 from nightshift.backends import WorkerResult
 from nightshift.config.manager import load_manager_config
 from nightshift.git import GitRunner
-from nightshift.git.refs import is_ancestor
+from nightshift.git.refs import commit_sha, is_ancestor, published_base
 from nightshift.git.sync import (
     SyncThrottle,
     maybe_sync_main_to_origin,
@@ -39,6 +39,7 @@ from nightshift.git.sync import (
 from nightshift.git.transport import (
     fetch_rendezvous_branch,
     normalize_wip_prefix,
+    prepare_worktree_base,
     prune_rendezvous_branch,
     publish_task_branch,
 )
@@ -886,3 +887,88 @@ def test_absent_make_pr_defers_to_manager(tmp_path: Path, monkeypatch) -> None:
         tmp_path, monkeypatch, "---\nmodel: auto\n---\nDo it."
     )
     assert mode == "none"  # the manager default; make_pr never forces a squash
+
+
+# --------------------------------------------------------------------------- #
+# the worker's base: unpushed commits on the manager's main
+# --------------------------------------------------------------------------- #
+
+
+def _commit(repo_root: Path, name: str) -> str:
+    (repo_root / name).write_text("x\n")
+    git_commit_all(repo_root, f"add {name}")
+    return git(repo_root, "rev-parse", "HEAD")
+
+
+def test_commit_sha_requires_the_commit_to_exist(tmp_path: Path) -> None:
+    _, _, repo_root, _ = _setup_manager_repo(tmp_path)
+    assert commit_sha(repo_root, "main") == canonical_head(repo_root)
+    # Plain ``git rev-parse`` echoes this back with exit 0.
+    assert commit_sha(repo_root, "12" * 20) is None
+
+
+def test_worker_base_falls_back_to_the_fetched_main(tmp_path: Path) -> None:
+    """A base the manager never pushed: cut from the remote's fresh main, not
+    from the clone's stale HEAD."""
+    _, _, repo_root, bare = _setup_manager_repo(tmp_path)
+    worker = _clone(bare, tmp_path / "box" / "longitude")
+    stale = git(worker, "rev-parse", "HEAD")
+    pushed = _commit(repo_root, "pushed.txt")
+    git(repo_root, "push", "origin", "main")
+    unpushed = _commit(repo_root, "unpushed.txt")
+
+    base = prepare_worktree_base(tmp_path / "box", "longitude", "origin", unpushed)
+    assert base == pushed != stale
+    setup_worktree(tmp_path / "box", "longitude", "10.t", base=base)
+    # A base that was pushed is used as given.
+    assert prepare_worktree_base(
+        tmp_path / "box", "longitude", "origin", stale
+    ) == stale
+
+
+def test_published_base_is_the_newest_commit_both_mains_have(tmp_path: Path) -> None:
+    _, _, repo_root, bare = _setup_manager_repo(tmp_path)
+    shared = canonical_head(repo_root)
+    assert published_base(repo_root, "origin") == shared
+    _commit(repo_root, "unpushed.txt")
+    assert published_base(repo_root, "origin") == shared
+    # Diverged: origin moved on too.
+    other = _clone(bare, tmp_path / "other")
+    _commit(other, "upstream.txt")
+    git(other, "push", "origin", "HEAD:main")
+    git(repo_root, "fetch", "origin", "main")
+    assert published_base(repo_root, "origin") == shared
+    # No such remote: nothing to compare with.
+    assert published_base(repo_root, "nowhere") == canonical_head(repo_root)
+
+
+def test_dispatch_with_unpushed_commits_on_main(tmp_path: Path) -> None:
+    """The order names a commit the worker can fetch, and a run that changes
+    nothing is not taken for an agent land of the unpushed commits."""
+    workspace, _, repo_root, _ = _setup_manager_repo(tmp_path)
+    (workspace / ".nightshift").mkdir(exist_ok=True)
+    (workspace / ".nightshift" / "manager.json").write_text(
+        json.dumps({"landing_mode": "push", "rendezvous_remote": "origin"})
+    )
+    tasks = workspace / "nightshift-tasks" / "main"
+    tasks.mkdir(parents=True, exist_ok=True)
+    (tasks / "10.t.md").write_text("Do a thing.")
+    pushed = canonical_head(repo_root)
+    unpushed = _commit(repo_root, "unpushed.txt")
+    with TestClient(create_app(workspace, store=SqliteStore())) as client:
+        client.post("/api/worker/checkin", json={"worker_id": "w", "backend": "claude-code"})
+        order = client.post(
+            "/api/worker/poll", json={"worker_id": "w", "backend": "claude-code"}
+        ).json()["work"]
+        assert order["task"] == "10.t"
+        assert order["base_ref"] == pushed != unpushed
+        result = client.post(
+            f"/api/worker/runs/{order['run_id']}/submit",
+            json={
+                "worker_id": "w", "lease_id": order["lease_id"], "task": "10.t",
+                "queue": "main", "title": "t", "status": "completed",
+                "landable": False, "result_line": "nothing to do",
+            },
+        ).json()
+        assert result["landed"] is False
+    assert canonical_head(repo_root) == unpushed

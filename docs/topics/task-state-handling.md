@@ -65,7 +65,7 @@ Every failure carries a `FailureKind`; `RetryPolicy.on_failure(kind)` (`lifecycl
 
 | Category | Kinds | Action | Consequence |
 |---|---|---|---|
-| **Environment** — the box is at fault | `model_unavailable`, `backend_unavailable`, `repo_unavailable`, `preflight_failed`, `worktree_failed`, `worker_launch`, `publish_failed` | `RETRY_ELSEWHERE` | Neutral to the task: no counter, no flags, no watch. The **submitting worker** is cooled down for that queue (300 s, `WORKER_COOLDOWN_SECONDS`) so a broken box stops eating the queue while other workers retry the task. |
+| **Environment** — the box is at fault | `model_unavailable`, `backend_unavailable`, `repo_unavailable`, `preflight_failed`, `worktree_failed`, `worker_launch`, `publish_failed` | `RETRY_ELSEWHERE` | Neutral to the task: no counter, no flags, no watch. The **submitting worker** is cooled down for that queue (300 s, `WORKER_COOLDOWN_SECONDS`) so a broken box stops eating the queue while other workers retry the task. Exception: the same `worktree_failed` error three times in a row (`RetryPolicy.worktree_repeat_limit`) quarantines the task, unless `quarantine_threshold` is 0. |
 | **Task** — the work failed | `worker_error` | `RETRY` (or `QUARANTINE` in worker quarantine mode) | Climbs the failure ladder (§4). |
 | **Recoverable** — work is preserved | `validation_error`, `blocked`, `merge_conflict`, `merge_rejected` | `HOLD` | DB `blocked` hold with an operator-visible reason; the branch survives for the Resolve flow. Does not arm the failure watch. |
 
@@ -221,5 +221,5 @@ The status segmented control offers Ready / Disabled / Quarantine / Failed / Com
 2. **An unrelated save never clears system state.** Releasing a task is always an explicit act: a flag toggle, a Reset, or a Resolve.
 3. **`blocked`/`repo_unavailable` are DB-only,** written by transitions and the reconciler, cleared by auto-clear paths or the Reset endpoint — never by `PATCH`.
 4. **State changes are atomic and fenced.** One `apply_transition` per outcome, CAS on `attempts.state`; a stale submit cannot double-write. Frontmatter writes are post-commit effects serialized on the tasks-repo executor, so worker and manager converge on the same file state.
-5. **Environment failures never count against a task.** They cool the worker down; the task retries elsewhere with its counter untouched.
+5. **Environment failures never count against a task.** They cool the worker down; the task retries elsewhere with its counter untouched. The one exception is a `worktree_failed` error repeated unchanged three times in a row, which quarantines the task.
 6. **Pauses survive restarts.** A failure-tripped queue stays paused until an operator presses Play.

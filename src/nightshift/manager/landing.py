@@ -35,7 +35,7 @@ from nightshift.git.landing import (
     squash_produce,
 )
 from nightshift.git.locks import repo_lock
-from nightshift.git.refs import main_sha, rev_parse
+from nightshift.git.refs import commit_sha, main_sha
 from nightshift.git.sync import SyncThrottle
 from nightshift.git.transport import fetch_rendezvous_branch, prune_rendezvous_branch
 from nightshift.git.worktrees import (
@@ -78,7 +78,7 @@ def base_ref_drifted(repo_root: Path, base_ref: str | None) -> bool:
     if not base_ref:
         return False
     head = canonical_head(repo_root)
-    return head is not None and head != base_ref and rev_parse(repo_root, base_ref) is not None
+    return head is not None and head != base_ref and commit_sha(repo_root, base_ref) is not None
 
 
 def main_advanced_sha(repo_root: Path, base_ref: str | None) -> str | None:
@@ -93,7 +93,7 @@ def main_advanced_sha(repo_root: Path, base_ref: str | None) -> str | None:
     head = canonical_head(repo_root)
     if not head or head == base_ref:
         return None
-    if rev_parse(repo_root, base_ref) is None:
+    if commit_sha(repo_root, base_ref) is None:
         return None
     return head
 

@@ -224,22 +224,42 @@ def _error_fields(outcome: Outcome) -> dict[str, Any]:
 
 
 def _environment_failure_transition(
-    ref: AttemptRef, outcome: Outcome
+    ref: AttemptRef, outcome: Outcome, policy: SubmitPolicy
 ) -> Transition:
     """An environment failure (the box is at fault, not the task): record it
     and release, but stay neutral to the task — no counter increment, no
     failed flag, no watch — and cool the submitting worker down so a broken
-    box stops eating the queue while other workers retry the task."""
+    box stops eating the queue while other workers retry the task.
+
+    The one exception: the same worktree error ``worktree_repeat_limit`` times
+    in a row quarantines the task, or it would be retried for ever."""
+    frontmatter: tuple[FrontmatterFlag, ...] = ()
+    events: tuple[TransitionEvent, ...] = ()
+    repeats = policy.same_worktree_failures + 1
+    if (
+        outcome.failure_kind is FailureKind.WORKTREE_FAILED
+        and policy.retry.quarantine_after > 0
+        and repeats >= policy.retry.worktree_repeat_limit
+    ):
+        # The end of git's message says what went wrong; the start is the argv.
+        error = " ".join((outcome.failure_reason or outcome.result_line).split())
+        flag, events = _looping_quarantine(
+            ref, repeats, f"same worktree error each time: {error[-200:]}"
+        )
+        frontmatter = (flag,)
     return Transition(
         ref=ref,
         fields=_error_fields(outcome),
         state=error_state_for(outcome.failure_kind),
-        effects=TaskEffects(worker_cooldown=True),
-        events=(TransitionEvent(
+        effects=TaskEffects(worker_cooldown=True, frontmatter=frontmatter),
+        events=(*events, TransitionEvent(
             "task_result", run_id=ref.id, queue=ref.queue, task=ref.task,
             payload={"status": outcome.status, "result_line": outcome.result_line},
-        ),),
-        response={"landed": False, "status": outcome.status, "quarantined": False},
+        )),
+        response={
+            "landed": False, "status": outcome.status,
+            "quarantined": bool(frontmatter),
+        },
     )
 
 
@@ -275,7 +295,7 @@ def _error_transition(
     quarantined = False
     match action:
         case RetryAction.RETRY_ELSEWHERE:
-            return _environment_failure_transition(ref, outcome)
+            return _environment_failure_transition(ref, outcome, policy)
         case RetryAction.HOLD:
             # The work is preserved and recoverable (a validation failure
             # keeps its branch; merge kinds go to resolve) — block (needs

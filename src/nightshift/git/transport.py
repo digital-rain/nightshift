@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from nightshift.git import GitRunner
-from nightshift.git.refs import rev_parse
+from nightshift.git.refs import commit_sha, rev_parse
 from nightshift.git.worktrees import queue_slug, worktree_branch
 
 
@@ -128,14 +128,16 @@ def prepare_worktree_base(
     """Cross-machine: make the manager's pinned ``base_ref`` reachable in the
     worker's clone, then return the commit-ish ``setup_worktree`` should cut from.
 
-    Fetches ``<remote> main`` (``base_ref`` is the manager's ``origin/main`` HEAD,
-    so it is reachable as an ancestor) and returns ``base_ref`` when it is now
-    present, else falls back to ``HEAD`` (best-effort; a stale clone still lands
-    co-located-style, and any real divergence surfaces as a land-time conflict).
+    Fetches ``<remote> main`` and returns ``base_ref`` when that commit is now
+    present. Otherwise (the manager pinned a commit it never pushed) falls back
+    to the ``<remote>/main`` just fetched, and only without one to ``HEAD``,
+    which may be stale. Any real divergence surfaces as a land-time conflict.
     """
     if not base_ref:
         return "HEAD"
     repo_root = workspace / repo
     # Best-effort fetch: the reachability check below is what actually decides.
     GitRunner(repo_root).run("fetch", remote, "main")
-    return base_ref if rev_parse(repo_root, base_ref) is not None else "HEAD"
+    if commit_sha(repo_root, base_ref) is not None:
+        return base_ref
+    return commit_sha(repo_root, f"refs/remotes/{remote}/main") or "HEAD"

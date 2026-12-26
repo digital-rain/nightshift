@@ -533,6 +533,36 @@ def test_environment_failure_cools_worker_not_task(tmp_path: Path) -> None:
         assert other is not None and other["task"] == "10.envy"
 
 
+def test_repeated_worktree_failure_quarantines_the_task(tmp_path: Path) -> None:
+    """The same worktree error three times in a row ends the retries; a
+    different error in between starts the count again."""
+    root = _seed(tmp_path, {"10.stuck": "Cannot be cut."})
+    with _client(root) as client:
+        def fail(n: int, reason: str) -> bool:
+            # A new worker each time: the last one is cooling down.
+            who = {"worker_id": f"w{n}", "backend": "claude-code"}
+            client.post("/api/worker/checkin", json=who)
+            order = client.post("/api/worker/poll", json=who).json()["work"]
+            assert order is not None and order["task"] == "10.stuck"
+            return client.post(
+                f"/api/worker/runs/{order['run_id']}/submit",
+                json={
+                    "worker_id": who["worker_id"], "lease_id": order["lease_id"],
+                    "task": "10.stuck", "queue": "main", "title": "stuck",
+                    "status": "error", "result_line": "worktree setup failed",
+                    "failure_kind": "worktree_failed", "failure_reason": reason,
+                },
+            ).json()["quarantined"]
+
+        reasons = ["bad ref a", "bad ref a", "disk full", "bad ref a", "bad ref a", "bad ref a"]
+        assert [fail(n, r) for n, r in enumerate(reasons)] == [False] * 5 + [True]
+        who = {"worker_id": "last", "backend": "claude-code"}
+        client.post("/api/worker/checkin", json=who)
+        assert client.post("/api/worker/poll", json=who).json()["work"] is None
+    brief = (root / "nightshift-tasks" / "main" / "10.stuck.md").read_text()
+    assert "quarantined: true" in brief and "bad ref a" in brief
+
+
 def test_land_resets_the_retry_counter(tmp_path: Path) -> None:
     """Per greenfield: a land resets attempts_without_progress (here: the
     counter row is deleted outright — reset is free)."""
