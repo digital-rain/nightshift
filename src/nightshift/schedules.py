@@ -40,6 +40,10 @@ from nightshift.task_files import (
 
 SCHEDULES_DIR = "schedules"
 RUN_KIND = "scheduled"
+# A worker runs each lane on its own thread, so a scheduled run and an ordinary
+# task never wait for each other. No lane means both kinds, one at a time.
+TASK_LANE = "tasks"
+SCHEDULED_LANE = "scheduled"
 # The Janitor's schedule (nightshift.janitor). No other schedule may have this
 # id, and it cannot be deleted or converted, which would separate it from its
 # inventory and findings.
@@ -51,6 +55,13 @@ MIN_PERIOD = timedelta(minutes=15)
 # ``paused_reason`` values. Only a failure pause is lifted by a later success.
 BY_OPERATOR = "operator"
 BY_FAILURE = "run failed"
+
+
+
+def in_lane(kind: object, lane: str | None) -> bool:
+    """Whether a task or attempt of this ``kind`` belongs to ``lane``."""
+    return lane is None or (kind == RUN_KIND) == (lane == SCHEDULED_LANE)
+
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}

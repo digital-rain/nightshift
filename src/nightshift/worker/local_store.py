@@ -3,7 +3,7 @@
 The manager owns durable cross-worker history (Postgres); this is just the
 *local* view a single worker shows on its Now / History screens. Records append
 to a small JSONL file under the worker's ``--workspace``; live "now playing"
-state is held in memory and read by the worker UI's status API.
+state (one entry per running task) is held in memory and read by the worker UI's status API.
 """
 
 from __future__ import annotations
@@ -53,7 +53,8 @@ class LocalStore:
         self._dir.mkdir(parents=True, exist_ok=True)
         self._path = self._dir / RUNS_FILE
         self._lock = threading.Lock()
-        self._now: NowPlaying | None = None
+        # Running tasks by run id: each of the worker's lanes can have one.
+        self._running: dict[str, NowPlaying] = {}
         # Session-resume hints (spec §7.5): ``(task, role) -> session_id`` for
         # the last completed step. In memory only — dropped on task end or
         # process restart (this dict is reborn empty each launch); nothing
@@ -93,7 +94,7 @@ class LocalStore:
         worktree: str | None = None,
     ) -> None:
         with self._lock:
-            self._now = NowPlaying(
+            self._running[run_id] = NowPlaying(
                 run_id=run_id,
                 task=task,
                 queue=queue,
@@ -105,29 +106,35 @@ class LocalStore:
                 worktree=worktree,
             )
 
-    def set_phase(self, phase: str) -> None:
+    def set_phase(self, run_id: str, phase: str) -> None:
         with self._lock:
-            if self._now is not None:
-                self._now.phase = phase
+            if run_id in self._running:
+                self._running[run_id].phase = phase
 
-    def log(self, line: str) -> None:
+    def log(self, run_id: str, line: str) -> None:
         with self._lock:
-            if self._now is not None:
-                self._now.log_tail.append(line)
+            if run_id in self._running:
+                self._running[run_id].log_tail.append(line)
 
-    def now(self) -> dict[str, Any] | None:
+    def running(self) -> list[dict[str, Any]]:
+        """Every task running now, the longest-running first."""
         with self._lock:
-            return self._now.to_dict() if self._now else None
+            return [now.to_dict() for now in self._running.values()]
+
+    def forget(self, run_id: str) -> None:
+        """Drop a run that ended without a result, so it does not look alive."""
+        with self._lock:
+            self._running.pop(run_id, None)
 
     def finish(self, record: dict[str, Any]) -> None:
         with self._lock:
             extras: dict[str, Any] = {"finished_at": _now_iso()}
-            if self._now is not None:
-                extras["started_at"] = self._now.started_at
+            now = self._running.pop(record.get("run_id") or "", None)
+            if now is not None:
+                extras["started_at"] = now.started_at
             record = {**record, **extras}
             with self._path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record) + "\n")
-            self._now = None
 
     # ---- history ---------------------------------------------------------- #
 

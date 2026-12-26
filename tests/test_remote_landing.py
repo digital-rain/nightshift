@@ -820,14 +820,14 @@ class _LoopClient:
     def __init__(self, client: TestClient) -> None:
         self._c = client
 
-    def checkin(self, worker_id, *, backend, queues, priorities, models=None, mcps=None, meta=None):
+    def checkin(self, worker_id, *, backend, queues, priorities, models=None, mcps=None, meta=None, lane=None):
         return self._c.post(
             "/api/worker/checkin",
             json={"worker_id": worker_id, "backend": backend, "queues": queues,
                   "priorities": priorities, "models": models, "mcps": mcps, "meta": meta},
         ).json()
 
-    def poll(self, worker_id, *, backend, queues, priorities, models=None, mcps=None, exclude_queues=None):
+    def poll(self, worker_id, *, backend, queues, priorities, models=None, mcps=None, exclude_queues=None, lane=None):
         return self._c.post(
             "/api/worker/poll",
             json={"worker_id": worker_id, "backend": backend, "queues": queues,

@@ -190,6 +190,8 @@ def create_app(
     app.state.cfg = cfg
     app.state.hub = Hub()
     app.state.sched_state = SchedulerState()
+    # Kept apart, so scheduled runs do not use up their queue's turns.
+    app.state.scheduled_sched_state = SchedulerState()
     # Workflow definitions (spec §3): shipped assets shadowed by operator
     # ``.nightshift/workflows/*.json``. Loaded at startup — a malformed
     # definition or dangling prompt reference fails the load loudly

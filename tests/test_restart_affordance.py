@@ -135,7 +135,7 @@ def test_worker_restart_idle_restarts_immediately(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         app.state.uvicorn_server = _StubServer()
-        assert local.now() is None  # idle
+        assert local.running() == []  # idle
         resp = client.post("/api/restart")
         assert resp.status_code == 200
         assert resp.json() == {"ok": True, "restarting": True, "pending": False}
@@ -157,7 +157,7 @@ def test_worker_restart_busy_is_pending(tmp_path: Path) -> None:
             run_id="r1", task="10.hi", queue="main", title="hi",
             model="auto", backend="claude-code",
         )
-        assert local.now() is not None
+        assert local.running()
 
         resp = client.post("/api/restart")
         assert resp.status_code == 200

@@ -1029,6 +1029,17 @@ def register_operator_api(
     # longer silently unpauses queues); only the UI cursor stays in-memory.
     _queue_cursors: dict[str, str | None] = {}
 
+    def _running_in(key: str, attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A queue's live attempts, the one shown as "now playing" first.
+
+        A queue can run one task per lane and worker. Ordinary tasks lead, then
+        the oldest, so "now playing" does not jump between them. Attempts store
+        the main queue as '' (see store._qkey), so compare labels."""
+        return sorted(
+            (a for a in attempts if queue_label(a.get("queue")) == key),
+            key=lambda a: (a.get("kind") == schedules.RUN_KIND, str(a.get("acquired_at"))),
+        )
+
     def _queue_state(
         queue: str | None,
         leases: list[dict[str, Any]],
@@ -1037,9 +1048,8 @@ def register_operator_api(
     ) -> dict[str, Any]:
         """Build a per-queue state dict in the shape the UI expects."""
         key = queue_label(queue)
-        # Lease rows store the main queue as '' (see store._qkey); normalize to
-        # the label before comparing.
-        lease = next((le for le in leases if queue_label(le.get("queue")) == key), None)
+        running = _running_in(key, leases)
+        lease = running[0] if running else None
         pause_reason = pauses.get(key)
         paused = pause_reason is not None
         if paused:
@@ -1054,16 +1064,15 @@ def register_operator_api(
             "mode": modes.get(key, "auto"),
             "now_playing": lease["task"] if lease else None,
             "cursor": _queue_cursors.get(key),
-            "run_id": lease.get("run_id") if lease else None,
+            "run_id": lease["id"] if lease else None,
+            "running": [{"task": le["task"], "run_id": le["id"]} for le in running],
             "active_playlist": queue,
             "running_playlist": queue if lease else None,
         }
 
     async def _state_payload() -> dict[str, Any]:
         store = _store()
-        # Live attempts projected to the historical lease dict shape (the
-        # ``run_id`` key _queue_state serves on the wire).
-        leases = [lease_view(a) for a in await store.live_attempts()]
+        leases = await store.live_attempts()
         pauses = await store.queue_pauses()
         modes = await store.queue_modes()
         focused = _active_playlist
@@ -1099,19 +1108,16 @@ def register_operator_api(
             # "auto" is the default — persisting None lets the store prune the
             # row once neither a pause nor a non-default mode remains.
             await store.set_queue_mode(key, None if req.mode == "auto" else req.mode)
-        async def _abort_live_attempts() -> None:
-            """Operator stop/skip: abort every live attempt in the queue —
+        async def _abort_live_attempts(*, only_current: bool = False) -> None:
+            """Operator stop: abort every live attempt in the queue; skip: only
+            the one shown as now playing, so a scheduled run beside it goes on —
             CAS RUNNING first, then LANDING (a stop cancels mid-land too,
             exactly as before). Phase 8 behavior fix: the attempt is stored
             ABORTED with ``finished_at`` instead of the pre-phase
             cancelled-lease + forever-``running`` run row; the ``run_finished``
             emit is unchanged."""
-            for att in await store.live_attempts():
-                # Attempt rows store the main queue as '' (see store._qkey);
-                # normalize to the label before comparing (main's fix, carried
-                # into the Phase 8 rewrite of this block).
-                if queue_label(att.get("queue")) != key:
-                    continue
+            running = _running_in(key, await store.live_attempts())
+            for att in running[:1] if only_current else running:
                 t = on_operator_stop(AttemptRef(
                     id=att["id"],
                     queue=_queue_from_label(att["queue"]),
@@ -1159,7 +1165,7 @@ def register_operator_api(
             await _abort_live_attempts()
             await store.set_queue_pause(key, None)
         elif req.action == "skip":
-            await _abort_live_attempts()
+            await _abort_live_attempts(only_current=True)
         elif req.action == "select":
             _queue_cursors[key] = req.task
         elif req.action == "retry":
@@ -1445,7 +1451,7 @@ def register_operator_api(
             fm_rows.extend(frontmatter_held_tasks(tasks_root, tasks_rel))
         return {
             "cursor": await store.max_event_id(),
-            "workers": [jsonable(w) for w in await store.list_workers()],
+            "workers": [jsonable(w) for w in await _registry().snapshot()],
             "leases": [
                 jsonable(lease_view(a)) for a in await store.live_attempts()
             ],

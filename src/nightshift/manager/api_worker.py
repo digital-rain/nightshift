@@ -107,7 +107,7 @@ from nightshift.manager.work_orders import (
     task_meta,
 )
 from nightshift.model_id import provider_of
-from nightshift.schedules import RUN_KIND
+from nightshift.schedules import RUN_KIND, SCHEDULED_LANE, in_lane
 from nightshift.spawn_daily import (
     is_failed,
     load_queue_config,
@@ -626,12 +626,16 @@ def register_worker_api(
     async def _expire_lost_runs(
         body: CheckinBody, previous: dict[str, Any] | None,
     ) -> None:
-        """A worker checks in only when it has no run in hand (at process start,
-        or after its loop failed), so a RUNNING attempt it still owns is lost.
+        """A worker's lane checks in only when it has no run in hand (at process
+        start, or after its loop failed), so a RUNNING attempt it still owns is
+        lost. The worker's other lane may be busy, so its runs are left alone,
+        unless this is a new process: then both lanes' runs are lost.
         Expire it now instead of waiting for the deadline. LANDING attempts are
         already submitted and belong to the land job."""
         old_pid = ((previous or {}).get("meta") or {}).get("pid")
-        same_process = old_pid is not None and old_pid == (body.meta or {}).get("pid")
+        pid = (body.meta or {}).get("pid")
+        same_process = old_pid is not None and old_pid == pid
+        new_process = None not in (old_pid, pid) and old_pid != pid
         reason = (
             "the worker hit an error and dropped this run" if same_process
             else "the worker restarted before this run finished"
@@ -641,6 +645,7 @@ def register_worker_api(
             if (
                 attempt.get("worker_id") != body.worker_id
                 or attempt.get("state") != AttemptState.RUNNING
+                or not (new_process or in_lane(attempt.get("kind"), body.lane))
             ):
                 continue
             t = on_deadline(
@@ -685,6 +690,7 @@ def register_worker_api(
         return JSONResponse(
             {
                 "ok": True,
+                "lanes": True,
                 "worker": jsonable(worker),
                 "cadences": {
                     "poll_seconds": cfg.cadences.poll_seconds,
@@ -802,13 +808,19 @@ def register_worker_api(
         # candidate left, let its earliest failed/blocked-retryable task back
         # into dispatch -- one at a time, never two failed tasks concurrently.
         # Failed tasks come from frontmatter; blocked-retryable come from DB.
+        # Each lane judges this by its own tasks: a queue with a frequent
+        # schedule would otherwise never get to its retries.
         for q in list(candidates_by_queue):
             label = queue_label(q)
             if label in queue_pauses:
                 continue
-            if any(queue_label(le.get("queue")) == label for le in active):
+            if any(
+                queue_label(le.get("queue")) == label
+                and in_lane(le.get("kind"), body.lane)
+                for le in active
+            ):
                 continue
-            cands = candidates_by_queue[q]
+            cands = [c for c in candidates_by_queue[q] if in_lane(c.kind, body.lane)]
             ready_exists = any((c.queue, c.task) not in blocked for c in cands)
             if ready_exists:
                 continue
@@ -820,6 +832,7 @@ def register_worker_api(
             retryable = [
                 r for r in [*fm_failed, *db_retryable]
                 if (q, r["task"]) not in backing_off
+                and in_lane(task_meta(tasks_root, r["task"], q).get("kind"), body.lane)
             ]
             if not retryable:
                 continue
@@ -836,13 +849,17 @@ def register_worker_api(
             models=body.models,
             mcps=body.mcps,
             janitor=body.janitor,
+            lane=body.lane,
         )
         chosen = pick_next(
             candidates_by_queue,
             worker=worker,
             leased=leased,
             blocked=blocked,
-            state=app.state.sched_state,
+            state=(
+                app.state.scheduled_sched_state if body.lane == SCHEDULED_LANE
+                else app.state.sched_state
+            ),
             dedication=dedication,
             requested={
                 (_queue_from_label(label), task)
@@ -850,7 +867,7 @@ def register_worker_api(
             },
         )
         if chosen is None:
-            return JSONResponse({"work": None, "queue_pauses": dict(queue_pauses)}, status_code=200)
+            return JSONResponse({"work": None, "lanes": True, "queue_pauses": dict(queue_pauses)}, status_code=200)
 
         order = await _lease_and_build(
             chosen.queue, chosen.task, chosen.repo, chosen.required_mcps,
@@ -858,10 +875,10 @@ def register_worker_api(
         )
         if order is None:
             # Lost a race for this task; let the worker poll again shortly.
-            return JSONResponse({"work": None}, status_code=200)
+            return JSONResponse({"work": None, "lanes": True}, status_code=200)
         if app.state.run_next.get(chosen.label) == chosen.task:
             del app.state.run_next[chosen.label]
-        return JSONResponse({"work": order, "queue_pauses": dict(queue_pauses)})
+        return JSONResponse({"work": order, "lanes": True, "queue_pauses": dict(queue_pauses)})
 
     @app.post("/api/worker/heartbeat", dependencies=[Depends(_require_secret)])
     async def worker_heartbeat(body: HeartbeatBody) -> JSONResponse:

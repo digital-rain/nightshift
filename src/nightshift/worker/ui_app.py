@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from nightshift.config.validate import build_get_response, validate_delta, write
 from nightshift.repos import known_repos
 from nightshift.worker.config import WorkerConfig
 from nightshift.worker.local_store import LocalStore
+from nightshift.worker.loop import WorkerLoop
 
 
 def _workspace_tier(workspace: Path) -> dict:
@@ -60,11 +62,10 @@ def _workspace_tier(workspace: Path) -> dict:
 
 
 def create_worker_app(
-    cfg: WorkerConfig, local: LocalStore, loop: Any | None = None
+    cfg: WorkerConfig, local: LocalStore, loops: Sequence[WorkerLoop] = ()
 ) -> FastAPI:
-    """``loop`` is the WorkerLoop whose poll thread this UI reports on. It is
-    optional so existing callers/tests keep working; without it ``/api/info``
-    simply reports no loop health."""
+    """``loops`` are the worker's lanes, which this UI reports on and drains
+    before a restart."""
     app = FastAPI(title="Nightshift Worker")
     # Operator-requested-restart state. ``restart_requested`` tells
     # ``__main__`` to re-exec after the server exits; ``restart_pending`` means
@@ -95,7 +96,7 @@ def create_worker_app(
                 "restart_pending": bool(app.state.restart_pending),
                 # A worker whose poll loop is wedged answers this endpoint
                 # exactly like a healthy one, so say which it is.
-                "loop": loop.loop_health() if loop is not None else None,
+                "loops": [loop.loop_health() for loop in loops],
                 # Same anchor as the manager's /api/info: this UI's "ago"
                 # strings are host timestamps, so the browser subtracts
                 # against the host's clock, not its own.
@@ -107,16 +108,22 @@ def create_worker_app(
     async def restart(request: Request) -> JSONResponse:
         """Operator-requested in-app restart with drain semantics.
 
-        If the worker loop is idle (no active run), trigger a deferred graceful
-        shutdown right away. If a run is in flight, mark restart-pending and
-        start a poller that fires the shutdown only once the run finishes — so
-        an operator restart never interrupts an executing task.
+        Every lane first stops taking work; otherwise one could keep starting
+        tasks while the other finishes, and the restart would never come. If
+        nothing is running, trigger a deferred graceful shutdown right away. If
+        a run is in flight, mark restart-pending and start a poller that fires
+        the shutdown only once every run finishes — so an operator restart never
+        interrupts an executing task.
         """
-        idle = local.now() is None
-        if idle:
+        for loop in loops:
+            loop.stop()
+
+        def busy() -> bool:
+            return bool(local.running()) or not all(loop.drained() for loop in loops)
+
+        if not busy():
             # Defer slightly so this 200 flushes before the socket tears down.
-            loop = asyncio.get_running_loop()
-            loop.call_later(0.2, _trigger_shutdown)
+            asyncio.get_running_loop().call_later(0.2, _trigger_shutdown)
             app.state.restart_pending = False
             return JSONResponse(
                 {"ok": True, "restarting": True, "pending": False}
@@ -130,10 +137,9 @@ def create_worker_app(
         app.state.restart_pending = True
 
         async def _drain_then_shutdown() -> None:
-            # Watch loop idleness (LocalStore.now() clears when a run finishes)
-            # from the event loop; the worker loop runs on its own thread, and
-            # LocalStore is internally locked, so this read is thread-safe.
-            while local.now() is not None:
+            # Polled from the event loop; the lanes run on their own threads,
+            # and both reads in busy() are thread-safe.
+            while busy():
                 await asyncio.sleep(0.5)
             _trigger_shutdown()
 
@@ -147,7 +153,7 @@ def create_worker_app(
 
     @app.get("/api/now")
     def now() -> JSONResponse:
-        return JSONResponse(local.now() or {})
+        return JSONResponse({"running": local.running()})
 
     @app.get("/api/history")
     def history(limit: int = 200) -> JSONResponse:

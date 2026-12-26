@@ -1,7 +1,7 @@
 """HTTP client the worker uses to talk to the manager.
 
-Synchronous (the worker's execution path is subprocess-bound and serial), thin
-wrapper over the manager's ``/api/worker/*`` endpoints with the optional
+Synchronous (the worker's execution path is subprocess-bound), shared by the
+worker's lanes (``httpx.Client`` is thread-safe), thin wrapper over the manager's ``/api/worker/*`` endpoints with the optional
 shared-secret header attached to every call.
 """
 
@@ -36,6 +36,7 @@ class ManagerClient:
         models: list[str] | None = None,
         mcps: list[str] | None = None,
         meta: dict[str, Any] | None = None,
+        lane: str | None = None,
     ) -> dict[str, Any]:
         resp = self._http.post(
             "/api/worker/checkin",
@@ -47,6 +48,7 @@ class ManagerClient:
                 "models": models,
                 "mcps": mcps,
                 "meta": meta,
+                "lane": lane,
             },
         )
         resp.raise_for_status()
@@ -62,6 +64,7 @@ class ManagerClient:
         models: list[str] | None = None,
         mcps: list[str] | None = None,
         exclude_queues: list[str] | None = None,
+        lane: str | None = None,
     ) -> dict[str, Any]:
         resp = self._http.post(
             "/api/worker/poll",
@@ -74,6 +77,7 @@ class ManagerClient:
                 "mcps": mcps,
                 "janitor": True,  # this version can do Janitor runs
                 "exclude_queues": exclude_queues,
+                "lane": lane,
             },
         )
         resp.raise_for_status()

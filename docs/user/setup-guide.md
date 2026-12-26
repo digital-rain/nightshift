@@ -194,6 +194,13 @@ Use it again when the repository has grown: it adds what is missing and leaves y
 *Disable* keeps a row but skips it in every run until you choose *Enable*.
 The model is *Janitor model* in Settings → Models, and changing it needs a manager restart.
 
+## What one worker runs at once
+
+A worker runs one ordinary task and one scheduled run (such as the Janitor) at the same time.
+Scheduled runs take turns among themselves, and so do ordinary tasks.
+The Workers page and the worker's own Now page list everything that is running.
+Expect up to two agents at once per worker, and allow for that in its machine and model limits.
+
 ## Add a second worker
 
 The point of a second worker is to run more tasks in parallel, or to compare backends/models head-to-head on the same queue. The manager treats each worker as independent and routes by the capabilities each one advertises.

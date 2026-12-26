@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 
@@ -34,6 +34,8 @@ class CheckinBody(BaseModel):
     # connectors wired into its harness. Both feed capability-based routing.
     models: list[str] | None = None
     mcps: list[str] | None = None
+    # The lane checking in (``schedules.in_lane``); None is a worker without lanes.
+    lane: Literal["tasks", "scheduled"] | None = None
     meta: dict[str, Any] | None = None
 
 
@@ -49,6 +51,7 @@ class PollBody(BaseModel):
     mcps: list[str] | None = None
     # Sent by workers that know how to do a Janitor run.
     janitor: bool = False
+    lane: Literal["tasks", "scheduled"] | None = None
     exclude_queues: list[str] | None = None
 
 

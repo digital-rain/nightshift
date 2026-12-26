@@ -108,9 +108,9 @@ class _EchoLocalStore(LocalStore):
         print(f"[{kw.get('task')}]")
         super().begin(**kw)
 
-    def log(self, line: str) -> None:
+    def log(self, run_id: str, line: str) -> None:
         sys.stdout.write(line)
-        super().log(line)
+        super().log(run_id, line)
 
     def finish(self, record: dict[str, Any]) -> None:
         status = record.get("status")

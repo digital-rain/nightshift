@@ -155,7 +155,7 @@ The manager serves the operator UI as static files from `src/nightshift/assets/u
 
 | Module | Responsibility |
 |--------|---------------|
-| `loop.py` | `WorkerLoop`: checkin → poll → execute → submit cycle |
+| `loop.py` | `WorkerLoop`: checkin → poll → execute → submit cycle, one loop per lane |
 | `execute.py` | Per-task execution: worktree, prompt, backend, validate — stops before landing |
 | `client.py` | HTTP client for the manager API (checkin, poll, heartbeat, submit) |
 | `config.py` | Re-export of `config/worker.py`: `.nightshift/worker.json` + `NIGHTSHIFT_*` env → `WorkerConfig` |
@@ -251,7 +251,14 @@ Conflicts refuse the land and preserve the branch for a resolve pass.
 ## Scheduling & routing
 
 Routing is pull-based.
-On every poll, the worker advertises: `queues`, `priorities`, `models`, `mcps`.
+On every poll, the worker advertises: `queues`, `priorities`, `models`, `mcps`, and its `lane`.
+
+A worker process polls from two threads, one per lane: `tasks` takes ordinary tasks and `scheduled` takes the runs that schedules create (the Janitor's included).
+So one worker can run one of each at the same time, and scheduled runs never use up the time for the queue.
+Both lanes share the worker's id, so queue dedication covers both.
+A lane's check-in expires only that lane's lost runs, and failed tasks are retried per lane.
+A poll without a `lane` takes either kind; a worker's `scheduled` lane stays idle until the manager reports that it knows lanes.
+
 The scheduler (`manager/scheduler.py`) does:
 
 1. Per queue: compute the ordered runnable tasks (excluding leased, blocked, after-blocked).

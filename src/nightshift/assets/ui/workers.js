@@ -29,9 +29,12 @@
   }
 
   function fmtNow(w) {
-    if (w.status === "busy" && w.current_task) {
-      const q = w.current_queue ? `${w.current_queue}/` : "";
-      return `▶ ${q}${w.current_task}`;
+    // One line per run: a worker does a scheduled run beside an ordinary task.
+    const runs = w.status === "busy" ? w.running || [] : [];
+    if (runs.length) {
+      return runs
+        .map((r) => `▶ ${r.queue ? `${r.queue}/` : ""}${r.task}${r.scheduled ? " (scheduled)" : ""}`)
+        .join("\n");
     }
     return w.status === "offline" ? "—" : "idle";
   }

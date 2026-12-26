@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Protocol
 
 from nightshift import janitor, playlists, repos
+from nightshift.schedules import in_lane
 from nightshift.spawn_daily import load_queue_config, split_frontmatter, task_priority
 from nightshift.task_files import live_ordered_queue
 
@@ -109,6 +110,7 @@ class TaskCandidate:
     workflow_error: str | None = None
     # A Janitor run: only a worker that knows how to do one may take it.
     janitor: bool = False
+    kind: str | None = None
 
     @property
     def label(self) -> str:
@@ -138,6 +140,7 @@ class WorkerFilter:
     models: list[str] | None = None
     mcps: list[str] | None = None
     janitor: bool = False
+    lane: str | None = None
 
     def _model_ok(self, cand: TaskCandidate) -> bool:
         if is_agnostic_model(cand.model):
@@ -155,6 +158,8 @@ class WorkerFilter:
         *,
         dedication: dict[str, list[str]] | None = None,
     ) -> bool:
+        if not in_lane(cand.kind, self.lane):
+            return False
         if self.queues is not None and cand.label not in self.queues:
             return False
         # Manager-side queue dedication: a dedicated queue's tasks are only
@@ -301,6 +306,7 @@ def build_candidates(
                 workflow_step=workflow_step,
                 workflow_error=workflow_error,
                 janitor=janitor_run,
+                kind=meta.get("kind") or None,
             )
         )
     return out

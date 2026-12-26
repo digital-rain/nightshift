@@ -64,33 +64,62 @@ async function loadInfo() {
   }
 }
 
+// One card per running task: a scheduled run goes on beside an ordinary task.
+// Cards are kept between refreshes so the log keeps its scroll position.
 async function refreshNow() {
-  let now = null;
+  let running = [];
   try {
-    now = await getJSON("/api/now");
+    running = (await getJSON("/api/now")).running || [];
   } catch (_e) {
-    now = null;
+    /* worker restarting: show it as idle */
   }
-  const idle = document.getElementById("now-idle");
-  const card = document.getElementById("now-card");
-  if (!now || !now.run_id) {
-    idle.hidden = false;
-    card.hidden = true;
-    return;
+  document.getElementById("now-idle").hidden = running.length > 0;
+  const wrap = document.getElementById("now-cards");
+  const cards = new Map([...wrap.children].map((c) => [c.dataset.run, c]));
+  for (const now of running) {
+    const card = cards.get(now.run_id) || nowCard(now.run_id);
+    cards.delete(now.run_id);
+    if (!card.parentNode) wrap.append(card);
+    fillNowCard(card, now);
   }
-  idle.hidden = true;
-  card.hidden = false;
-  document.getElementById("now-task").textContent = now.title || now.task;
-  document.getElementById("now-queue").textContent = now.queue || "main";
-  document.getElementById("now-repo").textContent = now.repo || "—";
-  document.getElementById("now-phase").textContent = now.phase || "worker";
-  document.getElementById("now-model").textContent = `model: ${now.model || "auto"}`;
-  document.getElementById("now-started").textContent = `started: ${now.started_at || "—"}`;
-  document.getElementById("now-branch").textContent = now.branch ? `branch: ${now.branch}` : "—";
-  document.getElementById("now-worktree").textContent = now.worktree ? `worktree: ${now.worktree}` : "—";
-  const log = document.getElementById("now-log");
+  for (const card of cards.values()) card.remove();
+}
+
+function nowCard(runId) {
+  const card = document.createElement("div");
+  card.className = "now-card";
+  card.dataset.run = runId;
+  card.innerHTML = `
+    <div class="now-head">
+      <span class="now-task"></span>
+      <span class="now-queue pill"></span>
+      <span class="now-repo pill"></span>
+      <span class="now-phase pill phase"></span>
+    </div>
+    <div class="now-meta">
+      <span class="now-model muted"></span>
+      <span class="now-started muted"></span>
+      <span class="now-branch muted"></span>
+      <span class="now-worktree muted"></span>
+    </div>
+    <pre class="now-log log"></pre>`;
+  return card;
+}
+
+function fillNowCard(card, now) {
+  const set = (name, text) => { card.querySelector(`.now-${name}`).textContent = text; };
+  set("task", now.title || now.task);
+  set("queue", now.queue || "main");
+  set("repo", now.repo || "—");
+  set("phase", now.phase || "worker");
+  set("model", `model: ${now.model || "auto"}`);
+  set("started", `started: ${now.started_at || "—"}`);
+  set("branch", now.branch ? `branch: ${now.branch}` : "—");
+  set("worktree", now.worktree ? `worktree: ${now.worktree}` : "—");
+  const log = card.querySelector(".now-log");
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
   log.textContent = (now.log_tail || []).join("");
-  log.scrollTop = log.scrollHeight;
+  if (atEnd) log.scrollTop = log.scrollHeight;
 }
 
 const STATE_LABELS = {

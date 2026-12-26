@@ -312,7 +312,7 @@ class _LoopClient:
 
     def checkin(
         self, worker_id, *, backend, queues, priorities,
-        models=None, mcps=None, meta=None,
+        models=None, mcps=None, meta=None, lane=None,
     ) -> dict[str, Any]:
         return self._c.post(
             "/api/worker/checkin",
@@ -321,7 +321,7 @@ class _LoopClient:
                   "meta": meta},
         ).json()
 
-    def poll(self, worker_id, *, backend, queues, priorities, models=None, mcps=None, exclude_queues=None):
+    def poll(self, worker_id, *, backend, queues, priorities, models=None, mcps=None, exclude_queues=None, lane=None):
         return self._c.post(
             "/api/worker/poll",
             json={"worker_id": worker_id, "backend": backend, "queues": queues,
@@ -792,7 +792,7 @@ class _FlakyClient:
         self.polls = 0
 
     def checkin(self, worker_id, *, backend, queues, priorities,
-                models=None, mcps=None, meta=None):
+                models=None, mcps=None, meta=None, lane=None):
         self.checkins += 1
         if self.checkins <= self.failures:
             raise ConnectionError("manager not accepting connections yet")

@@ -4,6 +4,9 @@ A worker is queue-agnostic by default: it polls and the manager hands back the
 next leased work order (or nothing). The worker executes it with its own
 backend, streams events + heartbeats to the manager (keeping the lease alive
 across long runs), then submits exactly once. Landing is the manager's job.
+
+A worker process runs one loop per lane, each on its own thread: one takes
+ordinary tasks and one takes scheduled runs, so neither waits for the other.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from nightshift import playlists
 from nightshift.git.worktrees import teardown_worktree, worktree_branch, worktree_dir
 from nightshift.lifecycle import Outcome, RunStatus
 from nightshift.model_id import provider_of
+from nightshift.schedules import SCHEDULED_LANE, TASK_LANE
 from nightshift.worker.client import ManagerClient
 from nightshift.worker.config import WorkerConfig
 from nightshift.worker.execute import execute_work_order
@@ -58,13 +62,24 @@ class WorkerLoop:
         *,
         poll_seconds: float = 5.0,
         heartbeat_seconds: float = 10.0,
+        lane: str | None = None,
+        wait_for: WorkerLoop | None = None,
     ) -> None:
+        """``lane`` limits the loop to scheduled runs or to ordinary tasks; None
+        takes both. ``wait_for`` is the loop that finds out whether the manager
+        knows lanes. One that does not would give both loops any task, and end
+        one's run whenever the other checks in, so this loop holds until then."""
         self.cfg = cfg
         self.client = client
         self.local = local
         self.poll_seconds = poll_seconds
         self.heartbeat_seconds = heartbeat_seconds
+        self.lane = lane
+        self._wait_for = wait_for
+        self.manager_has_lanes = False
         self._stop = threading.Event()
+        # Held while checking in, polling or running a task (see `drained`).
+        self._turn = threading.Lock()
         self._queue_failures: dict[str, int] = {}
         self._backoff_queues: set[str] = set()
         # Poll-loop health, surfaced on the worker UI (see `loop_health`).
@@ -85,7 +100,9 @@ class WorkerLoop:
             models=self.cfg.advertised_models(),
             mcps=self.cfg.mcps,
             meta=checkin_meta,
+            lane=self.lane,
         )
+        self.manager_has_lanes = bool(resp.get("lanes"))
         cad = resp.get("cadences", {})
         self.poll_seconds = float(cad.get("poll_seconds", self.poll_seconds))
         self.heartbeat_seconds = float(
@@ -95,7 +112,12 @@ class WorkerLoop:
             self.cfg.refresh_ms = int(cad["refresh_ms"])
 
     def stop(self) -> None:
+        """Take no more work. A task in progress is finished first."""
         self._stop.set()
+
+    def drained(self) -> bool:
+        """True once a stopped loop has nothing in hand and will take nothing."""
+        return self._stop.is_set() and not self._turn.locked()
 
     def run_forever(self) -> None:
         """Poll until stopped, surviving errors rather than dying on them.
@@ -108,11 +130,17 @@ class WorkerLoop:
         """
         backoff = _LOOP_BACKOFF_START
         while not self._stop.is_set():
+            if self._wait_for is not None and not self._wait_for.manager_has_lanes:
+                self._stop.wait(self._wait_for.poll_seconds)
+                continue
             try:
-                if not self._checked_in:
-                    self.checkin()
-                    self._checked_in = True
-                did_work = self.run_once()
+                with self._turn:
+                    if self._stop.is_set():
+                        break
+                    if not self._checked_in:
+                        self.checkin()
+                        self._checked_in = True
+                    did_work = self.run_once()
             except Exception as exc:  # noqa: BLE001 -- the whole point is to not die
                 # A failed check-in must be retried as a check-in, not skipped.
                 self._checked_in = False
@@ -137,6 +165,7 @@ class WorkerLoop:
         """What the UI shows about the poll loop: whether it is retrying, and
         why. A worker whose loop is wedged must never look healthy."""
         return {
+            "lane": self.lane,
             "checked_in": self._checked_in,
             "consecutive_errors": self.consecutive_errors,
             "last_error": self.last_error,
@@ -154,7 +183,9 @@ class WorkerLoop:
             models=self.cfg.advertised_models(),
             mcps=self.cfg.mcps,
             exclude_queues=sorted(self._backoff_queues) or None,
+            lane=self.lane,
         )
+        self.manager_has_lanes = bool(resp.get("lanes"))
         self._sync_backoff_with_manager(resp.get("queue_pauses") or {})
         work = resp.get("work")
         if not work:
@@ -249,7 +280,7 @@ class WorkerLoop:
             nonlocal current_phase, phase_started
             close_phase(time.monotonic())
             current_phase, phase_started = phase, time.monotonic()
-            self.local.set_phase(phase)
+            self.local.set_phase(run_id, phase)
             buffer.append(
                 {
                     "type": "task_status",
@@ -261,7 +292,7 @@ class WorkerLoop:
             flush()
 
         def on_log(line: str) -> None:
-            self.local.log(line)
+            self.local.log(run_id, line)
             buffer.append({"type": "task_log", "task": task, "line": line})
             if len(buffer) >= _LOG_FLUSH_LINES:
                 flush()
@@ -287,6 +318,9 @@ class WorkerLoop:
                 on_session=on_session,
             )
             flush()
+        except BaseException:
+            self.local.forget(run_id)
+            raise
         finally:
             hb_stop.set()
             hb.join(timeout=1)
@@ -368,6 +402,17 @@ class WorkerLoop:
         if result.get("next_order") is None:
             self.local.drop_sessions(task)
         return result
+
+
+def create_lanes(
+    cfg: WorkerConfig, client: ManagerClient, local: LocalStore
+) -> list[WorkerLoop]:
+    """The loops a worker process runs, one thread each."""
+    tasks = WorkerLoop(cfg, client, local, lane=TASK_LANE)
+    return [
+        tasks,
+        WorkerLoop(cfg, client, local, lane=SCHEDULED_LANE, wait_for=tasks),
+    ]
 
 
 def _safe_pid() -> int:

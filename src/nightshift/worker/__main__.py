@@ -1,6 +1,7 @@
 """Run a nightshift worker: ``python -m nightshift.worker``.
 
-Starts the poll loop (background thread) and the minimal worker UI (foreground
+Starts the poll loops (background threads: one for ordinary tasks, one for
+scheduled runs) and the minimal worker UI (foreground
 uvicorn). The only required setting is ``NIGHTSHIFT_MANAGER_URL`` (in ``.env`` or
 ``.nightshift/worker.json``); backend + routing are worker-owned.
 """
@@ -20,7 +21,7 @@ from nightshift.restart import re_exec
 from nightshift.worker.client import ManagerClient
 from nightshift.worker.config import load_worker_config
 from nightshift.worker.local_store import LocalStore
-from nightshift.worker.loop import WorkerLoop
+from nightshift.worker.loop import create_lanes
 from nightshift.worker.ui_app import create_worker_app
 
 
@@ -50,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_worker_config(workspace)
     local = LocalStore(cfg.workspace)
     client = ManagerClient(cfg.manager_url, shared_secret=cfg.shared_secret)
-    loop = WorkerLoop(cfg, client, local)
+    loops = create_lanes(cfg, client, local)
 
     providers = ",".join(sorted(cfg.providers())) or "?"
     url_tag = f" worker_url={cfg.worker_url}" if cfg.worker_url else ""
@@ -63,17 +64,23 @@ def main(argv: list[str] | None = None) -> int:
         line = describe_claude_billing(cfg.claude_billing, claude_bin=resolve_claude_bin())
         print(f"[nightshift-worker] claude-code billing: {line}")
 
-    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
-    loop_thread.start()
+    threads = [
+        threading.Thread(target=loop.run_forever, name=f"lane-{loop.lane}", daemon=True)
+        for loop in loops
+    ]
+    for thread in threads:
+        thread.start()
 
     if args.no_ui:
         try:
-            loop_thread.join()
+            for thread in threads:
+                thread.join()
         except KeyboardInterrupt:
-            loop.stop()
+            for loop in loops:
+                loop.stop()
         return 0
 
-    app = create_worker_app(cfg, local, loop)
+    app = create_worker_app(cfg, local, loops)
     ui_host = args.ui_host or cfg.ui_host
     ui_port = args.ui_port or cfg.ui_port
     print(f"[nightshift-worker] UI running on http://{ui_host}:{ui_port}")
@@ -98,11 +105,13 @@ def main(argv: list[str] | None = None) -> int:
         # Ctrl-C never re-execs (only an operator "Restart!" does).
         return 0
     finally:
-        loop.stop()
+        for loop in loops:
+            loop.stop()
     # A clean server exit with the restart flag set means the operator pressed
-    # "Restart!" in the worker UI. Join the loop thread briefly, then re-exec.
+    # "Restart!" in the worker UI. Join the loop threads briefly, then re-exec.
     if getattr(app.state, "restart_requested", False):
-        loop_thread.join(timeout=5)
+        for thread in threads:
+            thread.join(timeout=5)
         print("[nightshift-worker] restarting (operator requested)…")
         re_exec("nightshift.worker", original_args)
     return 0

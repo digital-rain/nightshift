@@ -70,7 +70,7 @@ const state = {
   showHidden: false,     // Playlists view: reveal disabled (hidden) playlists when true
   libraryCount: 0,       // main `.tasks` queue's task count (the "library" row)
   activePlaylist: null,  // focused queue: null = main `.tasks`, else playlist name
-  player: { state: "idle", mode: "auto", now_playing: null, cursor: null, run_id: null, active_playlist: null, running_playlist: null },
+  player: { state: "idle", mode: "auto", now_playing: null, running: [], cursor: null, run_id: null, active_playlist: null, running_playlist: null },
   players: {},           // per-queue runner state keyed by queue ("main" | playlist name), fed by multiplexed SSE
   logCache: {},          // "runId/task" -> full text
   expandedLogs: new Set(),
@@ -712,7 +712,7 @@ async function refreshQueues() {
 // running. Falls back to idle when the focused queue has no state yet.
 function applyFocusedState() {
   const st = state.players[focusedQueueKey()] || {
-    state: "idle", now_playing: null, cursor: null, run_id: null,
+    state: "idle", now_playing: null, running: [], cursor: null, run_id: null,
     active_playlist: state.activePlaylist, running_playlist: null,
   };
   updatePlayerState(st);
@@ -1883,6 +1883,24 @@ function runningHere() {
   return (state.player.running_playlist ?? null) === (state.activePlaylist ?? null);
 }
 
+// Every run live in the focused queue. There can be several: a worker runs a
+// scheduled task beside an ordinary one. `now_playing` is the first of them.
+function runningTasks() {
+  if (!runningHere()) return [];
+  const { running, now_playing: now, run_id: runId } = state.player;
+  if (running && running.length) return running;
+  return now ? [{ task: now, run_id: runId || state.currentRunId }] : [];
+}
+
+function isRunning(task) {
+  return runningTasks().some((r) => r.task === task);
+}
+
+function runIdFor(task) {
+  const run = runningTasks().find((r) => r.task === task);
+  return run ? run.run_id : null;
+}
+
 // True when `name` (null = main) is a queue with a live run. Reads the
 // per-queue map (fed by multiplexed SSE) so *every* running queue lights up,
 // not just the focused/primary one — two queues can run at once.
@@ -1939,14 +1957,14 @@ function playPriorityAllows(priority) {
   return state.playPriorities.includes(p);
 }
 
-// "Up next" = enabled, not-now-playing tasks that the play-priority filter lets
+// "Up next" = enabled tasks that are not running and that the play-priority filter lets
 // through. This mirrors the engine's play set so the count and Now list reflect
 // exactly what will run.
 function upNextItems() {
   return state.queue.filter(
     (i) =>
       !i.disabled &&
-      i.task !== state.player.now_playing &&
+      !isRunning(i.task) &&
       playPriorityAllows(i.priority)
   );
 }
@@ -1982,6 +2000,9 @@ function renderNowInner() {
   // playing and what's next.
   const active = state.player.state === "playing" || state.player.state === "paused";
   wrap.append(active ? executionCard() : idleHero());
+  for (const run of runningTasks()) {
+    if (run.task !== state.player.now_playing) wrap.append(alsoRunningCard(run));
+  }
   wrap.append(spacer());
   // Concurrent runs on *other* queues get an "up next"-sized slice each, so the
   // hero stays dedicated to the selected queue while it's still clear that work
@@ -2174,6 +2195,29 @@ function runningQueueSlice(key, st) {
   next.className = "upnext-next";
   const task = st && st.now_playing;
   next.textContent = task || "Starting…";
+  left.append(label, next);
+  const chev = document.createElement("span");
+  chev.className = "upnext-chev";
+  chev.innerHTML = "&#8250;";
+  card.append(left, chev);
+  return card;
+}
+
+// A run beside the one the execution card shows, in the same queue.
+function alsoRunningCard(run) {
+  const card = document.createElement("button");
+  card.className = "upnext running-slice";
+  card.type = "button";
+  card.addEventListener("click", () => openDetailScreen(run.task));
+  const left = document.createElement("div");
+  left.className = "upnext-left";
+  const label = document.createElement("div");
+  label.className = "upnext-label";
+  label.textContent = "Also running";
+  const next = document.createElement("div");
+  next.className = "upnext-next";
+  const item = state.queue.find((i) => i.task === run.task);
+  next.textContent = (item && item.title) || run.task;
   left.append(label, next);
   const chev = document.createElement("span");
   chev.className = "upnext-chev";
@@ -2408,7 +2452,7 @@ function queueItemRow(item) {
   li.className = "q-item";
   li.dataset.task = item.task;
   li.title = "Click to select · shift-click to multi-select · double-click to play/pause · Delete to remove";
-  const isNow = runningHere() && item.task === state.player.now_playing;
+  const isNow = isRunning(item.task);
   if (isNow) li.classList.add("now-playing");
   else if (item.task === state.selectedTask || item.task === state.player.cursor) li.classList.add("cursor");
   if (state.selectedTasks.has(item.task)) li.classList.add("selected");
@@ -2861,7 +2905,7 @@ async function applyQueueOrder(order) {
 async function rowSetDisabled(targets, disabled) {
   let skipped = false;
   for (const task of targets) {
-    if (task === state.player.now_playing) { skipped = true; continue; }
+    if (isRunning(task)) { skipped = true; continue; }
     const { ok, data } = await sendJSON(
       `/api/tasks/${encodeURIComponent(task)}${queueParam()}`, "PATCH", { disabled });
     if (!ok) { alert((data && data.error) || "could not update task"); break; }
@@ -2876,7 +2920,7 @@ async function rowSetDisabled(targets, disabled) {
 async function rowSetPriority(targets, level) {
   let skipped = false;
   for (const task of targets) {
-    if (task === state.player.now_playing) { skipped = true; continue; }
+    if (isRunning(task)) { skipped = true; continue; }
     const { ok, data } = await sendJSON(
       `/api/tasks/${encodeURIComponent(task)}${queueParam()}`, "PATCH", { priority: level });
     if (!ok) { alert((data && data.error) || "could not update task"); break; }
@@ -2895,7 +2939,7 @@ async function rowRemove(targets) {
     : `Remove "${targets[0]}.md" from ${where}? This deletes the file from this queue.`;
   if (!confirm(msg)) return;
   for (const task of targets) {
-    if (task === state.player.now_playing) {
+    if (isRunning(task)) {
       alert("The running task can't be removed — stop it first.");
       continue;
     }
@@ -5535,7 +5579,7 @@ function taskDetailContent(brief, draft, opts = {}) {
   const creating = !!opts.creating;
   const scheduleId = opts.scheduleId || null;
   const task = brief.task;
-  const locked = !creating && !scheduleId && runningHere() && task === state.player.now_playing;
+  const locked = !creating && !scheduleId && isRunning(task);
   const frag = document.createDocumentFragment();
 
   const found = creating || scheduleId ? null : latestRecordFor(task);
@@ -5713,7 +5757,7 @@ function taskDetailContent(brief, draft, opts = {}) {
   }
 
   if (isNow || rec) {
-    const runId = isNow ? (state.player.run_id || state.currentRunId) : (run && run.id);
+    const runId = isNow ? runIdFor(task) : (run && run.id);
     const lg = expando(isNow ? "Live log" : "Log", { open: isNow });
     lg.body.append(logPre(runId, task, { live: isNow, logId, isActive }));
     frag.append(lg.panel);
@@ -6433,8 +6477,7 @@ function applyTaskLog(frame) {
     if (log) log.textContent = logTail(state.logCache[key], 12);
   }
   // Keep the editable detail pane's read-only live log current too.
-  if (state.detailScreenTask && task === state.detailScreenTask &&
-      state.detailScreenTask === state.player.now_playing) {
+  if (state.detailScreenTask && task === state.detailScreenTask && isRunning(task)) {
     const slog = $("detail-screen-log");
     if (slog) slog.textContent = state.logCache[key];
   }

@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -234,10 +235,31 @@ def ensure_env_synced(
         # No lockfile to track — nothing to sync against.
         return PreflightResult(ok=True, synced=False)
 
+    # The worker's lanes share the venv: one syncs, the other waits and finds
+    # it done.
+    with _SYNC_LOCK:
+        return _sync_env(
+            repo_root, fingerprint, preflight_argv,
+            display=preflight_display or shlex.join(preflight_argv),
+            env=env, should_abort=should_abort,
+        )
+
+
+_SYNC_LOCK = threading.Lock()
+
+
+def _sync_env(
+    repo_root: Path,
+    fingerprint: str,
+    preflight_argv: list[str],
+    *,
+    display: str,
+    env: dict[str, str] | None,
+    should_abort: Callable[[], Any] | None,
+) -> PreflightResult:
     if _read_lock_marker(repo_root) == fingerprint:
         return PreflightResult(ok=True, synced=False)
 
-    display = preflight_display or shlex.join(preflight_argv)
     proc = run_interruptible(
         preflight_argv,
         cwd=repo_root,

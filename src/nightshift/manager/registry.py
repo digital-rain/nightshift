@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from nightshift.lifecycle import AttemptState
 from nightshift.manager.store import NightshiftStore
+from nightshift.schedules import RUN_KIND
 
 
 class Registry:
@@ -110,5 +112,32 @@ class Registry:
         return {w["id"] for w in await self._live_workers()}
 
     async def snapshot(self) -> list[dict[str, Any]]:
-        """Workers for the operator UI (id, backend, routing, status, current)."""
-        return await self._store.list_workers()
+        """Workers for the operator UI (id, backend, routing, status, current).
+
+        ``running`` lists what each one is executing, and decides busy or idle:
+        the stored row has room for one run, and a worker can have one per lane.
+        """
+        running: dict[str, list[dict[str, Any]]] = {}
+        for a in sorted(
+            await self._store.live_attempts(),
+            key=lambda a: (a.get("kind") == RUN_KIND, str(a.get("acquired_at"))),
+        ):
+            if a.get("state") == AttemptState.RUNNING:
+                running.setdefault(a["worker_id"], []).append({
+                    "task": a["task"], "queue": a["queue"], "run_id": a["id"],
+                    "scheduled": a.get("kind") == RUN_KIND,
+                })
+        out = []
+        for w in await self._store.list_workers():
+            runs = running.get(w["id"], [])
+            first = runs[0] if runs else {}
+            status = w["status"]
+            if status != "offline":
+                status = "busy" if runs else "idle"
+            out.append({
+                **w, "status": status, "running": runs,
+                "current_task": first.get("task"),
+                "current_queue": first.get("queue"),
+                "current_run_id": first.get("run_id"),
+            })
+        return out
