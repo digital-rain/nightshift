@@ -474,6 +474,8 @@ def phase_main_lifecycle(api: Api, clone: Path) -> str:
         f"'{bad}' to be quarantined after retry",
         lambda: api.get(f"/api/tasks/{bad}")["quarantined"],
     )
+    # The same submit pauses the queue just after it writes the flag.
+    wait_for("the queue to pause", lambda: api.state()["state"] == "paused", timeout=5.0)
     state = api.state()
     check(state["state"] == "paused" and state["pause_reason"] == "retry_failed",
           f"expected retry_failed pause, got {state}")
