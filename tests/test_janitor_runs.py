@@ -496,42 +496,46 @@ def test_discover_fills_an_empty_inventory_while_off(workspace: Path, agent: Age
         assert state["inventory"]["repo"] == "longitude"
 
 
-def test_the_thermo_review_reaches_the_agent_and_its_findings_are_marked(
-    workspace: Path, agent: Agent
+@pytest.mark.parametrize(
+    ("review", "heading"), [("thermo", "# Thermo review"), ("cleanup", "# Cleanup review")]
+)
+def test_a_review_reaches_the_agent_and_its_findings_are_marked(
+    workspace: Path, agent: Agent, review: str, heading: str
 ) -> None:
     root = tasks_root(workspace)
-    turn_on(workspace, max_thermo=4)
+    turn_on(workspace, **{f"max_{review}": 4})
     janitor.edit_inventory(root, "main", rows=[AREA], removed=[])
-    agent.findings = [brief("Plain"), brief("Deep", "thermo: true\n")]
+    agent.findings = [brief("Plain"), brief("Deep", f"{review}: true\n")]
     with client_for(workspace, Clock()) as client:
         loop, _ = worker(client, workspace)
         assert loop.run_once()
-        assert last(client)["result_line"] == "reviewed src/billing: 2 findings (1 thermo)"
-        assert {f["name"]: f["thermo"] for f in janitor.findings(root)} == {
-            "plain": False, "deep": True,
+        assert last(client)["result_line"] == f"reviewed src/billing: 2 findings (1 {review})"
+        assert {f["name"]: f["review"] for f in janitor.findings(root)} == {
+            "plain": None, "deep": review,
         }
-        assert janitor.last_run(root)["thermo"] == 1
+        assert janitor.last_run(root)[review] == 1
         client.post("/api/findings/promote?queue=", json={"names": ["deep"]})
         (task,) = client.get("/api/queue?queue=").json()
-        assert task["thermo"] is True
+        assert task["review"] == review
         prompt = agent.prompts[0]
         assert "Report at most 4 finding(s) from it" in prompt
-        assert prompt.index("# Janitor") < prompt.index("# Thermo review")
+        assert prompt.index("# Janitor") < prompt.index(heading)
 
         client.delete("/api/tasks/deep?queue=")
-        r = client.put("/api/janitor?queue=", json={"thermo": False})
-        assert r.json()["settings"]["thermo"] is False
+        r = client.put("/api/janitor?queue=", json={review: False})
+        assert r.json()["settings"][review] is False
         agent.findings = []
         run_again(workspace, 1)
         assert loop.run_once()
-        assert "# Thermo review" not in agent.prompts[1]
-        assert janitor.last_run(root)["thermo"] is None
-        r = client.put("/api/janitor?queue=", json={"thermo": True})
-        assert r.json()["settings"]["thermo"] is True
+        assert heading not in agent.prompts[1]
+        assert janitor.last_run(root)[review] is None
+        r = client.put("/api/janitor?queue=", json={review: True})
+        assert r.json()["settings"][review] is True
 
 
-def test_a_survey_has_no_thermo_review(workspace: Path, agent: Agent) -> None:
+def test_a_survey_has_no_further_reviews(workspace: Path, agent: Agent) -> None:
     turn_on(workspace)
     with client_for(workspace, Clock()) as client:
         assert worker(client, workspace)[0].run_once()
     assert "# Thermo review" not in agent.prompts[0]
+    assert "# Cleanup review" not in agent.prompts[0]

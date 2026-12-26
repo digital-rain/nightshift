@@ -166,6 +166,12 @@ def build_doc_prompt(
     return f"{header}\n{prompt_body}"
 
 
+# The Janitor's reviews after its first, in the order they are done. Each has a
+# switch, a limit ``max_<name>``, instructions ``janitor-<name>.md`` and a flag
+# of its name on its findings, all handled in :mod:`nightshift.janitor`.
+REVIEWS = ("thermo", "cleanup")
+
+
 def build_janitor_prompt(
     block: dict[str, Any], *, files: dict[str, str], output_dir: str,
     doc_files: list[dict] | None = None,
@@ -175,6 +181,7 @@ def build_janitor_prompt(
 
     The format is this worker's own asset and not part of the instructions,
     because the check of the report is this version's too."""
+    reviews = [r for r in REVIEWS if block.get(f"max_{r}")]
     if block["survey"]:
         asked = "Do a **survey**.\n"
         for rows, intro in (
@@ -191,11 +198,16 @@ def build_janitor_prompt(
             asked += f"- {row['kind']} `{row['name']}`"
             asked += f" (last time: {row['note']})\n" if row.get("note") else "\n"
         asked += f"\nReport at most {block['max_findings']} finding(s).\n"
-        if limit := block.get("max_thermo"):
+        for review in reviews:
             asked += (
-                "\nThen do the thermo review of the same rows, described below. "
-                f"Report at most {limit} finding(s) from it, on top of the others, "
-                "each with `thermo: true`.\n"
+                f"\nThen do the {review} review of the same rows, described below. "
+                f"Report at most {block[f'max_{review}']} finding(s) from it, on top of "
+                f"the others, each with `{review}: true`.\n"
+            )
+        if "cleanup" in reviews:
+            asked += (
+                "Leave a finding that only deletes, merges, simplifies or splits code "
+                "to the cleanup review, and use the other limits for the rest.\n"
             )
     extra = str(block.get("instructions") or "").strip()
     parts = [
@@ -203,7 +215,7 @@ def build_janitor_prompt(
         + f"The OUTPUT_DIR variable is: {output_dir}\n",
         f"## This run\n\n{asked}",
         str(block["prompt_text"]).strip() + "\n",
-        str(block["thermo_text"]).strip() + "\n" if block.get("max_thermo") else "",
+        *(str(block[f"{review}_text"]).strip() + "\n" for review in reviews),
         f"## Extra instructions for this playlist\n\n{extra}\n" if extra else "",
         asset("prompts", "janitor-report.md").read_text(),
     ]

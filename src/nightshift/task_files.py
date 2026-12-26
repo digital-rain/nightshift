@@ -13,6 +13,7 @@ from nightshift import playlists
 from nightshift._paths import asset
 from nightshift.git.store import commit_dispatch, commit_tasks
 from nightshift.git.worktrees import queue_slug
+from nightshift.prompts import REVIEWS
 from nightshift.queue_config import (
     apply_play_filter,
     load_order,
@@ -40,6 +41,11 @@ def resolve_title(task: str, meta: dict) -> str:
     if "title" in meta:
         return meta["title"]
     return task
+
+
+def review_of(meta: dict) -> str | None:
+    """Which of :data:`REVIEWS` a finding, or the task it became, is from."""
+    return next((review for review in REVIEWS if meta.get(review) is True), None)
 
 
 # Delimits the operator's original (pre-enhancement) brief at the END of a
@@ -1018,9 +1024,10 @@ def list_queue(tasks_root: Path, tasks_rel: str = "main") -> list[dict]:
                 if meta.get("kind") == "scheduled" else None
             ),
             # Set on a promoted Janitor finding: the run that found it, and
-            # whether its brief opens with a question for the operator.
+            # which review of that run, and whether its brief opens with a
+            # question for the operator.
             "found_by": str(meta.get("found_by") or "") or None,
-            "thermo": meta.get("thermo") is True,
+            "review": review_of(meta),
             "needs_decision": meta.get("needs_decision") is True,
             # Workflow badge (spec §9): the definition + engine-owned cursor.
             "workflow": str(meta.get("workflow") or "") or None,

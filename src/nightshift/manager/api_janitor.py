@@ -28,6 +28,8 @@ class JanitorUpdate(BaseModel):
     max_findings: int | None = None
     max_thermo: int | None = None
     thermo: bool | None = None
+    max_cleanup: int | None = None
+    cleanup: bool | None = None
     max_open: int | None = None
     auto_promote: bool | None = None
     finding_priority: int | None = None

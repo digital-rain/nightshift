@@ -22,6 +22,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from nightshift import playlists, schedules
+from nightshift.prompts import REVIEWS
 from nightshift.queue_config import (
     SORT_MANUAL,
     order_stems,
@@ -40,6 +41,7 @@ from nightshift.task_files import (
     read_task,
     render_new_brief,
     resolve_title,
+    review_of,
     rewrite_brief,
     set_frontmatter_text,
 )
@@ -57,6 +59,7 @@ LIMITS = {
     "areas_per_run": (1, 1, 5),
     "max_findings": (3, 1, 10),
     "max_thermo": (2, 1, 10),
+    "max_cleanup": (3, 1, 10),
     "max_open": (20, 1, 100),
 }
 REPORT_MAX_BYTES = 256 * 1024
@@ -155,8 +158,10 @@ class Settings:
     areas_per_run: int
     max_findings: int
     max_thermo: int
+    max_cleanup: int
     max_open: int
     thermo: bool
+    cleanup: bool
     auto_promote: bool
     finding_priority: int | None
     instructions: str
@@ -178,7 +183,7 @@ def read_settings(tasks_root: Path, tasks_rel: str = "main") -> Settings:
     priority = _whole(meta.get("finding_priority"))
     return Settings(
         **numbers,
-        thermo=meta.get("thermo") is not False,
+        **{review: meta.get(review) is not False for review in REVIEWS},
         auto_promote=meta.get("auto_promote") is True,
         finding_priority=priority,
         instructions=body.strip(),
@@ -207,7 +212,7 @@ def _checked(changes: dict[str, Any]) -> dict[str, Any]:
             out[key] = value
         elif key == "auto_promote":
             out[key] = True if value else None
-        elif key == "thermo":
+        elif key in REVIEWS:
             out[key] = None if value else False  # on unless turned off
         elif key == "finding_priority":
             if value is not None and (
@@ -487,7 +492,7 @@ def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
             "locations": _locations(meta),
             "needs_decision": meta.get("needs_decision") is True,
             "recommendation": recommendation(body),
-            "thermo": meta.get("thermo") is True,
+            "review": review_of(meta),
             FOUND_BY: found_by,
             "found_at": str(meta.get("found_at") or ""),
             "new": bool(latest) and found_by == latest,
@@ -634,11 +639,12 @@ def forget_removed(tasks_root: Path, tasks_rel: str) -> None:
 
 
 def open_work(tasks_root: Path, tasks_rel: str = "main") -> dict[str, int]:
-    """Findings waiting, and promoted ones not finished, disabled included."""
+    """Findings waiting, and the unfinished tasks in Up Next, whoever added them
+    and disabled ones included, but not the Janitor's own runs."""
     queued = 0
     for path in (tasks_root / tasks_rel).glob("*.md"):
         meta = split_frontmatter(path.read_text(errors="replace"))[0]
-        queued += bool(meta.get(FOUND_BY)) and not is_completed(meta)
+        queued += not is_completed(meta) and not is_run(meta)
     waiting = len(list((tasks_root / _findings_rel(tasks_rel)).glob("*.md")))
     return {"findings": waiting, "queued": queued}
 
@@ -734,10 +740,11 @@ def filed_work(tasks_root: Path, repo: str) -> list[dict[str, Any]]:
 
 def work_block(
     tasks_root: Path, tasks_rel: str, repo: str, prompt_text: str,
-    *, survey: bool = False, thermo_text: str = "",
+    *, survey: bool = False, review_texts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """The janitor part of a run's work order. ``rows`` and the two limits are
-    also kept on the attempt, because the report is checked against them, and
+    """The janitor part of a run's work order. ``review_texts`` has the
+    instructions of each of :data:`REVIEWS`. ``rows`` and the limits are also
+    kept on the attempt, because the report is checked against them, and
     ``repo``, because the playlist's may change before the report arrives."""
     check_repo(tasks_root, tasks_rel, repo)
     settings = read_settings(tasks_root, tasks_rel)
@@ -745,7 +752,13 @@ def work_block(
     rows = [] if survey else choose_rows(held["rows"], settings.areas_per_run)
     if held["rows"] and not rows and not survey:
         raise AllDisabled  # disabled since the run was queued; not a survey
-    thermo = bool(rows) and settings.thermo and bool(thermo_text)
+    reviews: dict[str, Any] = {}
+    for review in REVIEWS:
+        text = (review_texts or {}).get(review, "")
+        wanted = bool(rows) and getattr(settings, review) and bool(text)
+        # 0 when this review of the same rows is off.
+        reviews[f"max_{review}"] = getattr(settings, f"max_{review}") if wanted else 0
+        reviews[f"{review}_text"] = text if wanted else ""
     return {
         "rows": rows,
         "survey": not rows,
@@ -754,9 +767,7 @@ def work_block(
         "removed": held["removed"] if not rows else [],
         "rescan": not rows and bool(held["rows"]),
         "max_findings": settings.max_findings,
-        # The second review of the same rows; 0 when it is off.
-        "max_thermo": settings.max_thermo if thermo else 0,
-        "thermo_text": thermo_text if thermo else "",
+        **reviews,
         "repo": repo,
         "prompt_text": prompt_text,
         "instructions": settings.instructions,
@@ -767,7 +778,8 @@ def work_block(
 def persisted_block(block: dict[str, Any]) -> dict[str, Any]:
     """What an attempt remembers of :func:`work_block`."""
     kept = {key: block[key] for key in (
-        "rows", "survey", "rescan", "max_findings", "max_thermo", "repo",
+        "rows", "survey", "rescan", "max_findings", "repo",
+        *(f"max_{review}" for review in REVIEWS),
     )}
     return {"kind": "janitor", **kept}
 
@@ -795,7 +807,7 @@ class Finding:
     title: str
     locations: list[str]
     needs_decision: bool
-    thermo: bool
+    review: str | None  # one of REVIEWS, or None for the first review
     body: str
 
 
@@ -848,9 +860,11 @@ def _finding(text: object) -> Finding:
         raise ValueError(f"the finding {title!r} needs locations, each as file:line")
     if not body.strip():
         raise ValueError(f"the finding {title!r} has no text")
+    if sum(meta.get(review) is True for review in REVIEWS) > 1:
+        raise ValueError(f"the finding {title!r} must come from one review")
     return Finding(
         title, locations, needs_decision=meta.get("needs_decision") is True,
-        thermo=meta.get("thermo") is True, body=body.strip(),
+        review=review_of(meta), body=body.strip(),
     )
 
 
@@ -900,11 +914,11 @@ def check_report(report: object, block: dict[str, Any]) -> Report:
         if items:
             raise ValueError("a survey reports no findings")
     found = [_finding(text) for text in items]
-    second = sum(f.thermo for f in found)
-    for count, limit, what in (
-        (len(found) - second, block["max_findings"], "findings"),
-        (second, block.get("max_thermo") or 0, "thermo findings"),
-    ):
+    for review in (None, *REVIEWS):
+        count = sum(f.review == review for f in found)
+        # Absent from a run dispatched before the review existed.
+        limit = block.get(f"max_{review or 'findings'}") or 0
+        what = f"{review} findings" if review else "findings"
         if count > limit:
             raise ValueError(f"{count} {what}, but the limit is {limit}")
     return Report(
@@ -997,7 +1011,7 @@ def record(
         text = rewrite_brief(render_new_brief(finding.title, finding.body), {
             "locations": ", ".join(finding.locations),
             "needs_decision": True if finding.needs_decision else None,
-            "thermo": True if finding.thermo else None,
+            **({finding.review: True} if finding.review else {}),
             FOUND_BY: task,
             "found_at": stamp(now),
         })
@@ -1010,10 +1024,14 @@ def record(
         "rows": [_row(r) for r in block["rows"]],
         "added": len({_key(r) for r in rows} - {_key(r) for r in data["rows"]}),
         **result,
-        # None when the thermo review was off, so that 0 means it found nothing.
-        "thermo": (
-            sum(f.thermo for f in report.findings) if block.get("max_thermo") else None
-        ),
+        # None when a review was off, so that 0 means it found nothing.
+        **{
+            review: (
+                sum(f.review == review for f in report.findings)
+                if block.get(f"max_{review}") else None
+            )
+            for review in REVIEWS
+        },
     }
     index["recorded"] = dict(
         [*recorded.items(), (run_id, result)][-_RECORDED_KEPT:]

@@ -19,6 +19,7 @@ Write `$OUTPUT_DIR/report.json`:
 - `rows` has one entry for every row you were given, with the same `kind` and `name`, and a `note`.
 - If you reviewed only part of a row, set `"reviewed": "part"` and add `"split"`, the rows that replace it.
   Mark the parts you did review: `"split": [{"kind": "area", "name": "src/billing/tax", "reviewed": true}, {"kind": "area", "name": "src/billing/refunds"}]`.
+  The parts together must cover everything in the row; an `area` may name several paths, separated by commas.
 - `add` lists new rows worth reviewing later, and may be left out.
 - `retire` lists rows whose subject no longer exists, and may be left out.
   A row you were given that no longer exists goes here instead of in `rows`.
@@ -40,7 +41,7 @@ The brief.
 - `title` and `locations` are required, and each location is `file:line` or `file:line-line`.
 - Leave `needs_decision` out unless the operator must decide something first.
   With it, the brief opens with a `**Question:**` line and a `**Recommended answer:**` line.
-- Add `thermo: true` to a finding of the thermo review, if this run has one. Its limit is counted separately.
+- Mark a finding of the thermo review with `thermo: true`, and one of the cleanup review with `cleanup: true`, if this run has them. Never both on one finding: each review has its own limit.
 - Any other key is ignored.
 
 If a row is missing, there are more findings than allowed, or a finding lacks a title or a location, the whole report is refused and the run fails.

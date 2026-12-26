@@ -242,20 +242,28 @@ function paintJanitor(page) {
     ["No", () => !draft.thermo, () => { draft.thermo = false; }],
   ]), janitorNote(
     "A second, stricter review of the same areas, for correctness, security and structure. It makes each run longer and costlier.")));
+  section.append(janitorField("Cleanup review", labeledSegment("", "Cleanup review", false, rerender, [
+    ["Yes", () => draft.cleanup, () => { draft.cleanup = true; }],
+    ["No", () => !draft.cleanup, () => { draft.cleanup = false; }],
+  ]), janitorNote(
+    "A review of the same areas for dead and duplicate code, needless complexity, and functions and files that are too big. It makes each run longer and costlier.")));
 
   const numbers = document.createElement("div");
   numbers.className = "janitor-numbers";
   numbers.append(
     janitorNumber(page, "areas_per_run", "Areas per run"),
-    janitorNumber(page, "max_findings", "Findings per run"),
-    ...(draft.thermo ? [janitorNumber(page, "max_thermo", "Thermo findings per run")] : []),
-    janitorNumber(page, "max_open", "Stop when this many are open"),
+    janitorNumber(page, "max_findings", "Bugs per run"),
+    ...(draft.thermo ? [janitorNumber(page, "max_thermo", "Thermo bugs per run")] : []),
+    ...(draft.cleanup ? [janitorNumber(page, "max_cleanup", "Cleanup items per run")] : []),
+    janitorNumber(page, "max_open", "Skip runs at this many open"),
     janitorField("Priority of promoted tasks", repeatSelect("Priority of promoted tasks",
       [["", "Not set"], ...[0, 1, 2, 3, 4, 5].map((p) => [String(p), `P${p}`])],
       draft.finding_priority === null ? "" : String(draft.finding_priority),
       (v) => { draft.finding_priority = v === "" ? null : Number(v); }, rerender, false)),
   );
-  section.append(numbers);
+  section.append(numbers, janitorNote(
+    `${data.open.findings + data.open.queued} open now: ${data.open.findings} in FINDINGS and `
+    + `${data.open.queued} in Up Next. At the limit, runs are skipped until there are fewer.`));
 
   const auto = janitorField("Auto-promote", labeledSegment("", "Auto-promote", false, rerender, [
     ["Yes", () => draft.auto_promote, () => { draft.auto_promote = true; }],
@@ -345,12 +353,14 @@ function janitorFacts({ data, queue }) {
   const frag = document.createDocumentFragment();
   frag.append(metaGrid(pairs));
   if (last) {
+    const byReview = ["thermo", "cleanup"].filter((r) => typeof last[r] === "number")
+      .map((r) => `${last[r]} ${r}`).join(", ");
     const what = last.survey ? "Surveyed the repository"
       : `Reviewed ${last.rows.map((r) => r.name).join(", ")}`;
     const found = last.survey
       ? (last.added === undefined ? "" : `, ${last.added} row${last.added === 1 ? "" : "s"} added`)
       : `, ${last.findings} finding${last.findings === 1 ? "" : "s"}`
-        + (typeof last.thermo === "number" ? ` (${last.thermo} thermo)` : "");
+        + (byReview ? ` (${byReview})` : "");
     frag.append(janitorField("Last run", janitorButton(
       `${what} ${formatWhen(last.at)}${found}`, () => openTaskIn(last.task, queue), "link-btn")));
   }

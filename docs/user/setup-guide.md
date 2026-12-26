@@ -187,8 +187,8 @@ A finding tagged *Needs decision* opens with a question, and its row shows the r
 *Accept decision* in its menu, or *ACCEPT* on its page, takes that answer. To give another, write it in the brief and choose *Decided*. Either way it then promotes like the others.
 
 The schedule, the number of areas and findings per run and the inventory are on the same page.
-Each run reviews its areas twice: once for duplication, dead code and weak tests, then a stricter *Thermo review* for correctness, security and structure.
-The second one has its own limit on findings and can be turned off there.
+Each run reviews its areas three times: once for drift, hidden faults and weak tests, then a stricter *Thermo review* for correctness, security and structure, then a *Cleanup review* for code to delete, merge, simplify or split.
+The last two have their own limits on findings and can be turned off there.
 *Discover* fills the inventory from the repository, also before you turn the Janitor on, so that you can edit it first.
 Use it again when the repository has grown: it adds what is missing and leaves your rows alone.
 *Disable* keeps a row but skips it in every run until you choose *Enable*.

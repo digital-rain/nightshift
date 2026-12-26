@@ -152,7 +152,7 @@ def test_run_now_is_refused_at_the_limit(workspace: Path) -> None:
         find(workspace, brief())
         r = client.post("/api/janitor/run?queue=")
         assert r.status_code == 409
-        assert r.json()["error"] == "Waiting: 1 open (1 in FINDINGS, 0 in Up Next)"
+        assert r.json()["error"] == "Waiting: 3 open (1 in FINDINGS, 2 in Up Next)"
         assert get(client)["timing"]["held"] == r.json()["error"]
         put(client, max_open=5)
         assert client.post("/api/janitor/run?queue=").status_code == 200

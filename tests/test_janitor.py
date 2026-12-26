@@ -80,7 +80,8 @@ def test_first_switch_on_makes_the_files_and_queues_a_run(root: Path) -> None:
     assert (item.active, item.rule_text, item.title) == (True, "daily at 02:00", "Janitor")
     assert janitor.inventory(root, REL) == {"repo": "longitude", "rows": [], "removed": []}
     assert janitor.read_settings(root, REL) == janitor.Settings(
-        areas_per_run=1, max_findings=3, max_thermo=2, max_open=20, thermo=True,
+        areas_per_run=1, max_findings=3, max_thermo=2, max_cleanup=3, max_open=20,
+        thermo=True, cleanup=True,
         auto_promote=False, finding_priority=None, instructions="",
     )
 
@@ -484,37 +485,49 @@ def test_filed_work_covers_every_playlist_on_the_repo(found: Path) -> None:
 
 
 def test_at_the_limit_no_run_is_created_and_the_position_stays(found: Path) -> None:
-    janitor.save_settings(found, REL, {"max_open": 3}, now=NOW, schedule="every 1h",
+    janitor.save_settings(found, REL, {"max_open": 5}, now=NOW, schedule="every 1h",
                           timezone="UTC")
     janitor.promote(found, REL, ["two"])  # disabled, and still counted
     due = NOW + timedelta(hours=2)
     assert janitor.limit_reason(found, REL) == (
-        "Waiting: 3 open (2 in FINDINGS, 1 in Up Next)")
+        "Waiting: 5 open (2 in FINDINGS, 3 in Up Next)")  # with alpha and beta
     assert janitor.fire(found, REL, JANITOR_ID, due) is None
-    with pytest.raises(ValueError, match="Waiting: 3 open"):
+    with pytest.raises(ValueError, match="Waiting: 5 open"):
         janitor.run_now(found, REL, due)
     janitor.remove(found, REL, ["one"], now=due)
     assert janitor.fire(found, REL, JANITOR_ID, due) == "_janitor-20261225t1100z"
 
 
-# ----- the thermo review ----------------------------------------------------- #
+def test_the_limit_counts_every_open_task_but_not_the_janitors_run(root: Path) -> None:
+    turn_on(root)  # queues a run
+    (root / REL / "done.md").write_text("---\ncompleted: true\n---\nx")
+    assert janitor.open_work(root, REL) == {"findings": 0, "queued": 0}
+    (root / REL / "mine.md").write_text("---\ntitle: Mine\n---\nx")
+    assert janitor.open_work(root, REL) == {"findings": 0, "queued": 1}
 
 
-def test_thermo_findings_have_their_own_limit(root: Path) -> None:
+# ----- the thermo and cleanup reviews --------------------------------------- #
+
+
+@pytest.mark.parametrize("review", janitor.REVIEWS)
+def test_each_review_has_its_own_limit(review: str) -> None:
     def text(title: str, extra: str = "") -> str:
         return f"---\ntitle: {title}\nlocations: a.py:1\n{extra}---\n\nText.\n"
 
-    block = {**BLOCK, "max_findings": 1, "max_thermo": 1}
+    block = {**BLOCK, "max_findings": 1, f"max_{review}": 1}
     row = {**AREA, "reviewed": "all", "note": "n"}
-    both = [text("Plain"), text("Deep", "thermo: true\n")]
+    both = [text("Plain"), text("Deep", f"{review}: true\n")]
     report = janitor.check_report({"rows": [row], "findings": both}, block)
-    assert [f.thermo for f in report.findings] == [False, True]
+    assert [f.review for f in report.findings] == [None, review]
     for findings, reason in (
         ([*both, text("More")], "2 findings, but the limit is 1"),
-        ([*both, text("More", "thermo: true\n")], "2 thermo findings, but the limit is 1"),
+        ([*both, text("More", f"{review}: true\n")], f"2 {review} findings, but the limit is 1"),
     ):
         with pytest.raises(ValueError, match=reason):
             janitor.check_report({"rows": [row], "findings": findings}, block)
-    # Off, or a run dispatched before the thermo review existed.
-    with pytest.raises(ValueError, match="1 thermo findings, but the limit is 0"):
+    # Off, or a run dispatched before the review existed.
+    with pytest.raises(ValueError, match=f"1 {review} findings, but the limit is 0"):
         janitor.check_report({"rows": [row], "findings": both}, BLOCK)
+    marked_twice = text("Two", "thermo: true\ncleanup: true\n")
+    with pytest.raises(ValueError, match="must come from one review"):
+        janitor.check_report({"rows": [row], "findings": [marked_twice]}, block)

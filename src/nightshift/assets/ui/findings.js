@@ -176,8 +176,13 @@ function decisionBadge() {
     + "and mark it as decided.", "schedule-attention");
 }
 
-function thermoBadge() {
-  return smallBadge("Thermo", "Found by the second, stricter review");
+const REVIEW_BADGES = {
+  thermo: ["Thermo", "Found by the second, stricter review"],
+  cleanup: ["Cleanup", "Found by the cleanup review: code to delete, merge, simplify or split"],
+};
+
+function reviewBadge(review) {
+  return smallBadge(...REVIEW_BADGES[review]);
 }
 
 // The first line of the answer the brief recommends, under the row's title.
@@ -229,7 +234,7 @@ function findingRow(item) {
   li.append(grip, main);
 
   if (item.new) li.append(smallBadge("New", "From the latest run", "now"));
-  if (item.thermo) li.append(thermoBadge());
+  if (item.review) li.append(reviewBadge(item.review));
   if (item.needs_decision) li.append(decisionBadge());
   const more = document.createElement("button");
   more.type = "button";

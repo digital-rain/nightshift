@@ -60,7 +60,8 @@ _SCHEDULE_KEYS = (
     "schedule", "timezone", "status", "paused_reason", "paused_by",
     "anchor", "last_slot", "last_task", PROVENANCE_KEY, SOURCE_DIGEST_KEY,
     # The Janitor's settings.
-    "areas_per_run", "max_findings", "max_thermo", "max_open", "thermo",
+    "areas_per_run", "max_findings", "max_thermo", "max_cleanup", "max_open",
+    "thermo", "cleanup",
     "auto_promote", "finding_priority",
 )
 # State a task may carry that must not survive becoming a template.

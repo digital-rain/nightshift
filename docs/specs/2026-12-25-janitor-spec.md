@@ -118,12 +118,14 @@ A repo cannot publish a schedule under this id, and creating or renaming one to 
 | Janitor | `status` | off | on / off |
 | Schedule | `schedule`, `timezone` | `daily at 02:00`, manager host's zone | the existing schedule rules |
 | Areas per run | `areas_per_run` | 1 | 1–5 |
-| Findings per run | `max_findings` | 3 | 1–10 |
+| Bugs per run (the first review) | `max_findings` | 3 | 1–10 |
 | Thermo review (§8) | `thermo` | on | on / off |
-| Thermo findings per run, on top of the others | `max_thermo` | 2 | 1–10 |
+| Thermo bugs per run, on top of the others | `max_thermo` | 2 | 1–10 |
+| Cleanup review (§8) | `cleanup` | on | on / off |
+| Cleanup items per run, on top of the others | `max_cleanup` | 3 | 1–10 |
 | Auto-promote | `auto_promote` | off | on / off |
 | Priority of promoted tasks | `finding_priority` | not set, as for any new task | the existing priorities |
-| Stop when this many are open | `max_open` | 20 | 1–100 |
+| Skip runs at this many open | `max_open` | 20 | 1–100 |
 | Extra instructions | the file's body | empty | text |
 
 **Turning it on** for the first time creates the files in §4 in one commit and queues the first run at once.
@@ -140,7 +142,9 @@ A run already in the queue finishes normally.
 Turning it on again asks whether to start a new inventory or keep the current one.
 
 **The limit on open work** stops a backlog from growing unread.
-It counts findings waiting in FINDINGS plus promoted janitor tasks not yet finished, including disabled ones that need a decision.
+It counts findings waiting in FINDINGS plus every unfinished task in Up Next, whoever added it, including disabled ones, but not the Janitor's own runs.
+Until 2026-12-26 it counted only promoted janitor tasks; the operator asked for the total, which also matches the counts in the two section headers.
+The page shows the present count beside the setting.
 At the limit no run is created, and the Janitor shows, for example, "Waiting: 20 open (4 in FINDINGS, 16 in Up Next)".
 The position does not move, so one run follows as soon as the count drops.
 
@@ -281,6 +285,15 @@ After the sweep, the same run reviews the same rows again with the two lenses of
 The skill reviews a branch's changes; this variant, `assets/prompts/janitor-thermo.md`, covers all the code of the row, whatever its age.
 Its findings carry `thermo: true`, have a limit of their own and are badged "Thermo".
 A survey has no thermo review.
+
+**Cleanup review** (added 2026-12-26, operator).
+Then the same run reviews the same rows for code to delete, merge, restructure, simplify or split (`assets/prompts/janitor-cleanup.md`).
+The other reviews put the most harmful finding first, so under their limits a bug always displaced a cleanup; this one has a limit of its own and reports no bugs.
+It measures size and complexity before it reads, and groups small items of one module into one finding.
+While it is on, the other two leave findings that only tidy code to it.
+Its findings carry `cleanup: true` and are badged "Cleanup"; a finding belongs to one review.
+A survey has no cleanup review.
+What a repo wants its code judged by, such as its own written principles, goes in the playlist's extra instructions.
 
 ## 9. Findings
 
