@@ -50,7 +50,7 @@ A task with a **live** attempt (`running`, `landing`) cannot be re-leased (parti
 
 ### Transitions: pure core, atomic shell
 
-No handler mutates state directly. The pure functions in `transitions.py` (`on_submit`, `on_land_result`, `on_split_result`, `on_land_enqueued`, `on_deadline`, `on_operator_stop`, …) compute a `Transition` **value**: the attempt-row updates, the new `AttemptState`, the task-level `TaskEffects`, and the events to append. `store.apply_transition` applies it in one transaction with a CAS on `attempts.state` — a stale or duplicate submit simply fails the CAS and writes nothing.
+No handler mutates state directly. The pure functions in `transitions.py` (`on_submit`, `on_land_result`, `on_split_result`, `on_land_enqueued`, `on_deadline`, `on_operator_stop`, `on_operator_abort`, …) compute a `Transition` **value**: the attempt-row updates, the new `AttemptState`, the task-level `TaskEffects`, and the events to append. `store.apply_transition` applies it in one transaction with a CAS on `attempts.state` — a stale or duplicate submit simply fails the CAS and writes nothing.
 
 `TaskEffects` splits into transactional and post-commit parts:
 
@@ -116,7 +116,7 @@ Pause state lives in the store (`queue_state` table) since rebuild Phase 7 — a
 
 | Reason | Trigger | Cleared by |
 |---|---|---|
-| `operator` | Transport Pause / Stop | Play |
+| `operator` | Transport Pause / Stop (Stop keeps an earlier reason) | Play |
 | `consecutive_failures` | Phase A: two unrelated failures in a row | Play |
 | `retry_failed` | Phase B: a retried task failed again | Play |
 
@@ -164,7 +164,21 @@ Independently of the manager, each worker counts consecutive `error`/`blocked` s
 | **Ready** on an expired task | Detail-pane status control → the same `reset` endpoint | Emits `task_released` with the expired attempt's id, which takes the task off `/api/expired` and clears its backoff. A `ci_red`/`repo_unavailable` hold stays. Not needed for the retry itself. |
 | **Run now** | History run pane → `play` with a `task` | Unpauses the queue and puts that task ahead of all others (in memory; dropped by Pause/Stop/Skip). If something holds it back, the response lists it in `waiting_on`. |
 | **Resolve** | Detail-pane button (conflict/validation holds) | Spawns the resolve subprocess; the resolved SHA lands via the repo executor and the origin attempt transitions accordingly. |
-| **Play / Pause / Stop** | Transport | Durable pause set/clear (§5); Stop also aborts live attempts. |
+| **Abort** | "…" row menu, detail pane, Now card → `POST /api/runs/{run_id}/abort` | Aborts that one run and holds its task `blocked` with the reason `aborted by operator`, in one transaction. Reset (Status → Ready) releases it. A `landing` or finished run is refused with 409. |
+| **Skip** | Transport | The same abort and hold, for the queue's current run. |
+| **Play / Pause / Stop** | Transport | Durable pause set/clear (§5); Stop also aborts live attempts, without a hold: the queue stays paused, and Play starts them again. |
+
+### How a worker hears of an abort
+
+The manager never calls a worker.
+The response to the run's next heartbeat carries `aborted: true` (`cadences.heartbeat_seconds`, 10 s by default).
+The worker then kills the running child process (agent, preflight or validate), removes the worktree and branch, and polls again without submitting.
+The built-in `nightshift` backend stops at its next turn: a model call or shell command in progress finishes first.
+A worker that predates this ignores the field and runs to the end; its submit is refused with 409.
+
+The hold is what keeps the freed worker from taking the same task again.
+The Phase B retry path skips it too, even when the task is also `failed: true`.
+Aborting a scheduled run pauses its schedule, as any other block on a scheduled run does.
 
 An unrelated Save never releases anything — there is no implicit clearing anywhere in `patch_task`.
 

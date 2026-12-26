@@ -647,7 +647,21 @@ function renderRunningIndicator() {
   }
 }
 
-function updatePlayerState(player) {
+// The open detail pane's task has just stopped running. If it is held now (Abort
+// and Skip do that), say so in the pane's draft, which was filled in before: its
+// Status control would show Ready, and saving would not lift the hold.
+async function holdDetailDraft(task) {
+  await loadBlocked();
+  const hold = state.blockedTasks[task];
+  if (!hold || hold.state !== "blocked") return;
+  if (state.detailScreenTask !== task || !state.detailDraft) return;
+  state.detailDraft.blocked = state.detailDraft.blockedInitial = true;
+  if (state.view === "detail") renderDetailScreen();
+}
+
+function updatePlayerState(player, { detail = true } = {}) {
+  const open = state.detailScreenTask;
+  const wasRunning = open && isRunning(open);
   state.player = { ...state.player, ...player };
   if (player.run_id) state.currentRunId = player.run_id;
   // Seed the per-queue map from an aggregate payload so badges/indicator are
@@ -673,7 +687,8 @@ function updatePlayerState(player) {
   // Keep the playlists screen's per-queue "running" badges live as runs start
   // and stop on queues other than the focused one.
   if (state.view === "playlists") renderPlaylists();
-  if (state.detailScreenTask && state.view === "detail") renderDetailScreen();
+  if (detail && state.detailScreenTask && state.view === "detail") renderDetailScreen();
+  if (wasRunning && !isRunning(open)) holdDetailDraft(open);
   // syncActivePlaylist may have reset the brand-tag text; re-apply the hint.
   renderRunningIndicator();
 }
@@ -716,6 +731,23 @@ function applyFocusedState() {
     active_playlist: state.activePlaylist, running_playlist: null,
   };
   updatePlayerState(st);
+}
+
+// Catch up with runs that started or ended by themselves, so that a task a worker
+// has just picked up reads as running (and can be aborted). An open detail pane
+// is rebuilt only when its own task started or stopped running: a rebuild takes
+// the cursor out of the field being typed in.
+async function refreshPlayer() {
+  await refreshQueues();
+  const next = state.players[focusedQueueKey()];
+  const key = (p) => JSON.stringify([
+    p.state, p.now_playing, p.running_playlist, (p.running || []).map((r) => r.run_id),
+  ]);
+  if (!next || key(next) === key(state.player)) return;
+  const task = state.detailScreenTask;
+  const was = task && isRunning(task);
+  updatePlayerState(next, { detail: false });
+  if (task && state.view === "detail" && isRunning(task) !== was) renderDetailScreen();
 }
 
 // Sequence counter for activatePlaylist: only the most-recently-started call
@@ -1901,6 +1933,29 @@ function runIdFor(task) {
   return run ? run.run_id : null;
 }
 
+// Abort the runs of these tasks: the manager closes each run, and its worker
+// kills the agent and discards the work on its next heartbeat. The tasks stay in
+// the queue, held as Blocked, or a free worker would start them again at once.
+async function abortTasks(tasks) {
+  const runs = runningTasks().filter((r) => tasks.includes(r.task) && r.run_id);
+  if (!runs.length) return;
+  const what = runs.length > 1 ? `${runs.length} running tasks` : `"${runs[0].task}"`;
+  if (!confirm(
+    `Abort ${what}? The worker stops and the work of this run is discarded. `
+    + "The task stays in the queue, blocked until you set it to Ready."
+  )) return;
+  for (const run of runs) {
+    const { ok, data } = await sendJSON(
+      `/api/runs/${encodeURIComponent(run.run_id)}/abort`, "POST");
+    if (!ok) alert(`${run.task}: ${(data && data.error) || "could not abort the run"}`);
+  }
+  await loadBlocked();
+  await refreshQueues();
+  applyFocusedState();
+  await Promise.all([loadRuns(), loadQueue()]);
+  if (state.detailScreenTask && state.view === "detail") renderDetailScreen();
+}
+
 // True when `name` (null = main) is a queue with a live run. Reads the
 // per-queue map (fed by multiplexed SSE) so *every* running queue lights up,
 // not just the focused/primary one — two queues can run at once.
@@ -1957,14 +2012,15 @@ function playPriorityAllows(priority) {
   return state.playPriorities.includes(p);
 }
 
-// "Up next" = enabled tasks that are not running and that the play-priority filter lets
-// through. This mirrors the engine's play set so the count and Now list reflect
+// "Up next" = enabled tasks that are not running or blocked and that the
+// play-priority filter lets through. This mirrors the engine's play set so the count and Now list reflect
 // exactly what will run.
 function upNextItems() {
   return state.queue.filter(
     (i) =>
       !i.disabled &&
       !isRunning(i.task) &&
+      ((state.blockedTasks || {})[i.task] || {}).state !== "blocked" &&
       playPriorityAllows(i.priority)
   );
 }
@@ -1998,7 +2054,9 @@ function renderNowInner() {
   // Column 1, ordered: Now executing (or idle hero) → spacer → Up Next. The
   // full queue lives on its own page; the Now screen stays focused on what's
   // playing and what's next.
-  const active = state.player.state === "playing" || state.player.state === "paused";
+  // A paused queue with nothing running (after Stop) has nothing to show there.
+  const active = state.player.state === "playing"
+    || (state.player.state === "paused" && !!state.player.now_playing);
   wrap.append(active ? executionCard() : idleHero());
   for (const run of runningTasks()) {
     if (run.task !== state.player.now_playing) wrap.append(alsoRunningCard(run));
@@ -2069,6 +2127,14 @@ function executionCard() {
   toggle.addEventListener("click", (e) => { e.stopPropagation(); togglePlayPause(); });
   const actions = document.createElement("div");
   actions.className = "exec-actions";
+  if (now) {
+    const abort = document.createElement("button");
+    abort.className = "ghost-btn danger";
+    abort.textContent = "Abort";
+    abort.title = "Abort this task: the worker stops and discards the work";
+    abort.addEventListener("click", (e) => { e.stopPropagation(); abortTasks([now]); });
+    actions.append(abort);
+  }
   actions.append(toggle);
   head.append(actions);
 
@@ -2320,9 +2386,10 @@ function renderQueue() {
 function renderQueueNow() {
   const ul = $("queue");
   if (!ul) return;
-  // A re-render replaces the row buttons the floating menu is anchored to, so
-  // close it first rather than leave it pointing at a detached trigger.
-  closeRowMenu();
+  // Opening the menu selects its row, which re-renders this list, and so does
+  // every live update. The menu acts on task names, not on the replaced rows, so
+  // it stays open until what it offers is no longer true.
+  if (!rowMenuFor || rowMenuState(rowMenuFor.targets) !== rowMenuFor.state) closeRowMenu();
   ul.innerHTML = "";
   // Chrome: the active queue's name (playlist or main) above the list.
   const plLabel = $("queue-playlist");
@@ -2672,6 +2739,16 @@ let rowMenuEl = null;
 // The single nested flyout (e.g. "Priority ›"). Tracked separately so it can be
 // opened/closed independently of its parent menu.
 let rowSubmenuEl = null;
+// { targets, state } while the open menu is a queue row's; null for other lists.
+let rowMenuFor = null;
+
+// What a queue row's menu depends on: which targets exist, are disabled, or run.
+function rowMenuState(targets) {
+  return JSON.stringify(targets.map((t) => {
+    const item = state.queue.find((i) => i.task === t);
+    return [!!item, !!(item && item.disabled), isRunning(t)];
+  }));
+}
 
 function closeRowSubmenu() {
   if (rowSubmenuEl) {
@@ -2681,6 +2758,7 @@ function closeRowSubmenu() {
 }
 
 function closeRowMenu() {
+  rowMenuFor = null;
   closeRowSubmenu();
   if (rowMenuEl) {
     rowMenuEl.remove();
@@ -2778,14 +2856,26 @@ function openRowMenu(anchor, item) {
     return found && found.disabled;
   });
 
+  const running = targets.filter(isRunning);
+
   const items = [
     { label: "Add to playlist" + suffix, act: () => rowAddToPlaylist(targets) },
-    { label: "Get info", act: () => openTaskDetail(item.task), disabled: many },
+    {
+      // Opens one task's pane, so it's only offered for a single target.
+      label: "Get info", act: () => openTaskDetail(item.task), disabled: many,
+      hint: "Select a single task to view its info",
+    },
     { divider: true },
     { label: "Play next" + suffix, act: () => rowPlayNext(targets) },
     { label: "Play last" + suffix, act: () => rowPlayLast(targets) },
     { label: "Priority", submenu: () => buildPrioritySubmenu(targets) },
     { divider: true },
+    {
+      label: "Abort" + (running.length > 1 ? ` (${running.length})` : ""),
+      act: () => abortTasks(running),
+      disabled: !running.length,
+      hint: "Only a running task can be aborted",
+    },
     {
       label: (allDisabled ? "Enable" : "Disable") + suffix,
       act: () => rowSetDisabled(targets, !allDisabled),
@@ -2823,9 +2913,7 @@ function openRowMenu(anchor, item) {
     } else if (spec.disabled) {
       b.textContent = spec.label;
       b.disabled = true;
-      // "Get info" opens one task's pane, so it's only offered for a single
-      // target — disable it (with a hint) when several are selected.
-      b.title = "Select a single task to view its info";
+      b.title = spec.hint;
     } else {
       b.textContent = spec.label;
       // Moving onto a non-submenu item dismisses any open flyout so two menus
@@ -2842,6 +2930,7 @@ function openRowMenu(anchor, item) {
 
   document.body.append(menu);
   rowMenuEl = menu;
+  rowMenuFor = { targets, state: rowMenuState(targets) };
   positionRowMenu(menu, anchor);
 }
 
@@ -2910,7 +2999,7 @@ async function rowSetDisabled(targets, disabled) {
       `/api/tasks/${encodeURIComponent(task)}${queueParam()}`, "PATCH", { disabled });
     if (!ok) { alert((data && data.error) || "could not update task"); break; }
   }
-  if (skipped) alert("The running task can't be changed — stop it first.");
+  if (skipped) alert("The running task can't be changed — abort it first.");
   await loadQueue();
 }
 
@@ -2925,7 +3014,7 @@ async function rowSetPriority(targets, level) {
       `/api/tasks/${encodeURIComponent(task)}${queueParam()}`, "PATCH", { priority: level });
     if (!ok) { alert((data && data.error) || "could not update task"); break; }
   }
-  if (skipped) alert("The running task can't be changed — stop it first.");
+  if (skipped) alert("The running task can't be changed — abort it first.");
   await loadQueue();
 }
 
@@ -2940,7 +3029,7 @@ async function rowRemove(targets) {
   if (!confirm(msg)) return;
   for (const task of targets) {
     if (isRunning(task)) {
-      alert("The running task can't be removed — stop it first.");
+      alert("The running task can't be removed — abort it first.");
       continue;
     }
     const { ok, data } = await sendJSON(
@@ -3958,7 +4047,7 @@ function renderPlaylists() {
 function renderPlaylistsNow() {
   const ul = $("playlists");
   if (!ul) return;
-  closeRowMenu();
+  if (!rowMenuFor) closeRowMenu();  // a queue row's menu is not this list's
   ul.innerHTML = "";
   // Disabled playlists are hidden from the default view; the "Hidden" toggle
   // reveals them (rendered muted, with their hide button flipped to "unhide").
@@ -4778,7 +4867,7 @@ function settingsControls(brief, draft, rerender, locked, creating) {
   if (locked) {
     const note = document.createElement("div");
     note.className = "ctl-note";
-    note.textContent = "Stop the run to edit the playing task.";
+    note.textContent = "Abort the run to edit this task.";
     wrap.append(note);
   }
   return wrap;
@@ -5827,7 +5916,7 @@ function taskDetailContent(brief, draft, opts = {}) {
       }
       const where = state.activePlaylist || "the main queue";
       if (!confirm(`Remove "${task}.md" from ${where}? This deletes the file from this queue.`)) return;
-      if (locked) { alert("The running task can't be removed — stop it first."); return; }
+      if (locked) { alert("The running task can't be removed — abort it first."); return; }
       const { ok, data } = await sendJSON(
         `/api/tasks/${encodeURIComponent(task)}${queueParam()}`, "DELETE");
       if (!ok) { alert((data && data.error) || "could not remove task"); return; }
@@ -5836,6 +5925,14 @@ function taskDetailContent(brief, draft, opts = {}) {
       await loadQueue();
     });
     actions.append(delBtn);
+  }
+  if (isNow) {
+    const abortBtn = document.createElement("button");
+    abortBtn.className = "btn danger";
+    abortBtn.textContent = "Abort";
+    abortBtn.title = "Abort this task: the worker stops and discards the work";
+    abortBtn.addEventListener("click", () => abortTasks([task]));
+    actions.append(abortBtn);
   }
   if (!creating && rec && run && isResolvable(rec)) {
     appendResolveButton(actions, run.id, task, rec);
@@ -6449,6 +6546,7 @@ function scheduleRefresh() {
   if (refreshTimer) return;
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
+    refreshPlayer();
     loadRuns();
     loadQueue();
     loadPlaylists();

@@ -91,7 +91,8 @@ function harness(queue, { hideDisabled = false, selected = [] } = {}) {
     "$", "state", "EYE_ICON", "EYE_OFF_ICON", "closeRowMenu", "autoImportBadge",
     "activePlaylistRow", "upNextItems", "syncQueuePlayButton", "queueItemRow",
     "renderPauseBanner", "renderQueue", "renderQueueTabs",
-    `${visibleSrc}
+    `let rowMenuFor = null;  // no menu is open
+     ${visibleSrc}
      ${renderSrc}
      ${toggleSrc}
      return { visibleQueueItems, renderQueueNow, syncHideDisabledButton, toggleHideDisabled };`,

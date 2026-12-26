@@ -108,8 +108,8 @@ both pinned to the smoke model via `PATCH`.
    `now_playing` and a `run_id`.
 6. **Pause mid-run** — state flips to `paused`, but the in-flight lease
    survives (pause never cancels work).
-7. **Stop** — the attempt is aborted. The backend is still mid-sleep; when
-   it finishes and submits, the manager must fence the stale submit (409):
+7. **Stop** — the attempt is aborted. The queue stays paused, and the
+   worker hears of the abort on its next heartbeat and kills the run mid-sleep:
    nothing lands, the stopped run must not complete.
 8. **Start again** — the good task re-runs under a new lease, validation
    (`test -f smoke-artifact.txt`) passes, and the run squash-lands on the
@@ -133,7 +133,8 @@ both pinned to the smoke model via `PATCH`.
 ### Playlist transport and disable/enable (`phase_playlist_run_pause_stop`, `phase_disable_enable`)
 
 12. **Run/pause/stop** the edited task on the named queue — the same
-    contract steps 5–7 proved on main, including the stale-submit fence.
+    contract steps 5–7 proved on main. Then **abort** the task: it is held as
+    blocked, the worker stops, and Reset releases it.
 13. **Disable while paused** — with the task disabled, pressing play
     dispatches nothing (several poll cycles, no lease).
 14. **Enable on the live queue** — the task starts immediately.

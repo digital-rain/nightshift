@@ -12,6 +12,8 @@ Outcomes (the unified :class:`nightshift.lifecycle.Outcome`):
 * ``blocked``                        — the agent emitted ``NIGHTSHIFT_BLOCKED:``
   and made no commits (an honest hold for the manager to record + a human/agent
   to resolve). No ``.BLOCKED`` file is written anywhere.
+* ``aborted``                        — ``should_abort`` fired (the operator aborted
+  the run): the child process is killed and the worktree and branch discarded.
 * ``error``                          — worker/launch/validation failure (branch
   kept on validation failure so the work can be resolved).
 """
@@ -60,6 +62,8 @@ from nightshift.worker.config import WorkerConfig
 PhaseCb = Callable[[str], None]
 # Log callback: (line) -> None, streamed to the manager + local tail.
 LogCb = Callable[[str], None]
+# Abort check: () -> a reason once the run should stop, else None.
+AbortCb = Callable[[], "str | None"]
 
 
 def _materialize_order_docs(
@@ -276,6 +280,8 @@ def _execute_read_only(
     on_phase: PhaseCb,
     on_log: LogCb,
     fail: Callable[..., Outcome],
+    should_abort: AbortCb,
+    abort_outcome: Callable[[], Outcome | None],
     on_session: Callable[[str], None] | None = None,
 ) -> Outcome:
     """Run a workflow doc step or a Janitor run: a throwaway read-only worktree
@@ -366,7 +372,7 @@ def _execute_read_only(
             timeout=cfg.model_timeout_seconds or None,
         )
         on_log(f"  running {run.what} [{provider}] ({bare_model})...\n")
-        result = backend.run(spec, capture_log, lambda: None)
+        result = backend.run(spec, capture_log, should_abort)
         if on_session and result.session_id:
             on_session(result.session_id)
 
@@ -381,6 +387,8 @@ def _execute_read_only(
             "billing": result.billing,
         }
 
+        if (stopped := abort_outcome()) is not None:
+            return stopped.model_copy(update=tele)
         if result.returncode == LAUNCH_FAILED:
             return fail(
                 FailureKind.WORKER_LAUNCH, result.error,
@@ -449,12 +457,15 @@ def execute_work_order(
     on_phase: PhaseCb,
     on_log: LogCb,
     on_session: Callable[[str], None] | None = None,
+    should_abort: AbortCb = lambda: None,
 ) -> Outcome:
     """Run one work order to a landable (or failed) state. Never touches main.
 
     ``on_session`` (optional) receives the backend's session id when one is
     parseable — the worker-local resume hint (spec §7.5). It never rides the
-    outcome (nothing crosses the wire)."""
+    outcome (nothing crosses the wire). ``should_abort`` stops the run at any
+    point; it is checked before a phase's result is read, because a killed phase
+    looks like a failed one, or like a finished one."""
     from nightshift.backends import (
         CONFIG_FAILED,
         LAUNCH_FAILED,
@@ -504,6 +515,21 @@ def execute_work_order(
             **tele,
         )
 
+    def abort_outcome() -> Outcome | None:
+        if should_abort() is None:
+            return None
+        on_log("\n── aborted by operator ──\n")
+        return Outcome(
+            status=RunStatus.ABORTED,
+            result_line="aborted by operator",
+            landable=False,
+            model=model,
+            backend=provider,
+            validate_cmd=validate_ran,
+            worktree=wt_path,
+            **tele,
+        )
+
     resolved_model, model_error = cfg.resolve_model(config_blob.get("model"))
     if model_error:
         return fail(FailureKind.MODEL_UNAVAILABLE, model_error)
@@ -547,6 +573,7 @@ def execute_work_order(
             model=model, provider=provider, backend=backend, bare_model=bare_model,
             wt_path=wt_path, config_blob=config_blob,
             on_phase=on_phase, on_log=on_log, fail=fail,
+            should_abort=should_abort, abort_outcome=abort_outcome,
             on_session=on_session,
         )
 
@@ -628,7 +655,10 @@ def execute_work_order(
                 preflight_argv=preflight_argv,
                 preflight_display=preflight_display,
                 env=env,
+                should_abort=should_abort,
             )
+            if (stopped := abort_outcome()) is not None:
+                return stopped
             if pre.synced:
                 on_log("  preflight: environment synced to lockfile\n")
             if not pre.ok:
@@ -653,7 +683,7 @@ def execute_work_order(
             timeout=cfg.model_timeout_seconds or None,
         )
         on_log(f"  running worker [{provider}] ({bare_model})...\n")
-        result = backend.run(spec, capture_log, lambda: None)
+        result = backend.run(spec, capture_log, should_abort)
         if on_session and result.session_id:
             on_session(result.session_id)
 
@@ -668,6 +698,8 @@ def execute_work_order(
             "billing": result.billing,
         }
 
+        if (stopped := abort_outcome()) is not None:
+            return stopped
         if result.returncode == LAUNCH_FAILED:
             return fail(
                 FailureKind.WORKER_LAUNCH,
@@ -759,8 +791,10 @@ def execute_work_order(
             validate_argv,
             cwd=wt_dir,
             env=env,
-            should_abort=lambda: None,
+            should_abort=should_abort,
         )
+        if (stopped := abort_outcome()) is not None:
+            return stopped
         if validate.returncode != 0:
             preserve = True
             tail = (validate.stdout[-1500:] + "\n" + validate.stderr[-500:]).strip()

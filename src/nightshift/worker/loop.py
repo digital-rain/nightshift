@@ -299,8 +299,9 @@ class WorkerLoop:
 
         # Keep the lease alive across a long backend run.
         hb_stop = threading.Event()
+        aborted = threading.Event()  # the operator aborted this run
         hb = threading.Thread(
-            target=self._heartbeat_loop, args=(lease_id, hb_stop), daemon=True
+            target=self._heartbeat_loop, args=(lease_id, hb_stop, aborted), daemon=True
         )
         hb.start()
 
@@ -316,6 +317,7 @@ class WorkerLoop:
             outcome = execute_work_order(
                 self.cfg, order, on_phase=on_phase, on_log=on_log,
                 on_session=on_session,
+                should_abort=lambda: "operator" if aborted.is_set() else None,
             )
             flush()
         except BaseException:
@@ -337,9 +339,12 @@ class WorkerLoop:
 
         return self._submit(order, outcome)
 
-    def _heartbeat_loop(self, lease_id: str, stop: threading.Event) -> None:
+    def _heartbeat_loop(
+        self, lease_id: str, stop: threading.Event, aborted: threading.Event,
+    ) -> None:
         while not stop.wait(self.heartbeat_seconds):
-            self.client.heartbeat(self.cfg.worker_id, lease_id=lease_id)
+            if self.client.heartbeat(self.cfg.worker_id, lease_id=lease_id):
+                aborted.set()
 
     def _submit(self, order: dict[str, Any], outcome: Outcome) -> dict[str, Any]:
         run_id = order["run_id"]
@@ -357,10 +362,12 @@ class WorkerLoop:
             **outcome.model_dump(),
         }
         result: dict[str, Any] = {}
-        try:
-            result = self.client.submit(run_id, payload)
-        except Exception as exc:
-            result = {"landed": False, "error": str(exc)}
+        # The manager closed an aborted run itself and would refuse a submit.
+        if outcome.status is not RunStatus.ABORTED:
+            try:
+                result = self.client.submit(run_id, payload)
+            except Exception as exc:
+                result = {"landed": False, "error": str(exc)}
         self._note_submit_outcome(order.get("queue") or "main", outcome.status)
         # Phase 7: a landable submit returns immediately with {"queued": true}
         # (the land runs async on the manager's repo executor). The published

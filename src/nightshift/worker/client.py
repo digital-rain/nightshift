@@ -85,14 +85,16 @@ class ManagerClient:
 
     def heartbeat(
         self, worker_id: str, *, lease_id: str | None = None, phase: str | None = None
-    ) -> None:
+    ) -> bool:
+        """Report liveness. True when the manager says the run was aborted."""
         try:
-            self._http.post(
+            resp = self._http.post(
                 "/api/worker/heartbeat",
                 json={"worker_id": worker_id, "lease_id": lease_id, "phase": phase},
             )
-        except httpx.HTTPError:
-            pass  # heartbeat is best-effort; the next one re-establishes liveness
+            return resp.is_success and resp.json().get("aborted") is True
+        except (httpx.HTTPError, ValueError):
+            return False  # best-effort; the next one re-establishes liveness
 
     def post_events(self, run_id: str, events: list[dict[str, Any]]) -> None:
         if not events:

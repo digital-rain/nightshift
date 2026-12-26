@@ -151,7 +151,7 @@ Every key is editable in the manager Settings UI, which writes back to this file
 | Key | Default | Meaning |
 |---|---|---|
 | `cadences.poll_seconds` | `5.0` | Worker idle poll interval (sent to workers at checkin). |
-| `cadences.heartbeat_seconds` | `10.0` | Worker→manager heartbeat interval that keeps a lease alive. |
+| `cadences.heartbeat_seconds` | `10.0` | Worker→manager heartbeat interval that keeps a lease alive. Also how long an abort can take to reach the worker. |
 | `cadences.lease_ttl_seconds` | `120.0` | Lease lifetime before the manager reclaims it. |
 | `cadences.worker_stale_seconds` | `45.0` | Silence after which a worker is marked `offline`. |
 | `cadences.refresh_ms` | `20000` | UI safety-poll fallback (SSE is the primary live channel). |
@@ -422,7 +422,7 @@ Worker-facing (`X-Nightshift-Secret` required when a secret is set):
 
 - `POST /api/worker/checkin` — register + advertise capabilities; receive cadences.
 - `POST /api/worker/poll` — capability filter in, leased work order out (or none).
-- `POST /api/worker/heartbeat` — keep a lease/worker alive.
+- `POST /api/worker/heartbeat` — keep a lease/worker alive; the response says when the operator aborted the run.
 - `POST /api/worker/runs/{run_id}/events` — stream logs/phases.
 - `POST /api/worker/runs/{run_id}/submit` — submit the result for landing.
 

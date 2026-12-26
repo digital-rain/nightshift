@@ -91,7 +91,7 @@ sequenceDiagram
   end
 
   W->>W: setup worktree, build prompt, run backend
-  W->>M: POST /api/worker/heartbeat (keep lease alive)
+  W->>M: POST /api/worker/heartbeat (keep lease alive, hear of an abort)
   W->>W: validate (just validate or per-queue cmd)
 
   alt validated

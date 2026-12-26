@@ -76,7 +76,11 @@ from nightshift.task_files import (
     read_task,
     set_task_meta,
 )
-from nightshift.transitions import on_operator_stop
+from nightshift.transitions import (
+    ABORT_HOLD_REASON,
+    on_operator_abort,
+    on_operator_stop,
+)
 
 
 class QueueImport(BaseModel):
@@ -1089,6 +1093,50 @@ def register_operator_api(
     async def get_state() -> JSONResponse:
         return JSONResponse(await _state_payload())
 
+    async def _abort_running(ref: AttemptRef) -> bool:
+        """Abort one running attempt and hold its task. False if it is no
+        longer running, and then nothing is written."""
+        applied = await _store().apply_transition(
+            on_operator_abort(ref), expected_status=AttemptState.RUNNING
+        )
+        if applied is None:
+            return False
+        await _emit(
+            "run_finished", run_id=ref.id, queue=ref.queue, task=ref.task,
+            payload={"status": "aborted", "reason": ABORT_HOLD_REASON},
+        )
+        await _emit(
+            "task_blocked", queue=ref.queue, task=ref.task,
+            payload={"reason": ABORT_HOLD_REASON},
+        )
+        await _emit("queue_changed", queue=ref.queue, task=ref.task)
+        return True
+
+    @app.post("/api/runs/{run_id}/abort")
+    async def abort_run(run_id: str) -> JSONResponse:
+        """Abort one run. Its worker is told on its next heartbeat, kills the
+        agent and discards the work. A run that is landing is refused: the
+        worker is done with it, and its commit may already be on main."""
+        attempt = await _store().get_attempt(run_id)
+        if attempt is None:
+            return JSONResponse({"error": "unknown run"}, status_code=404)
+        ref = AttemptRef(
+            id=run_id,
+            queue=_queue_from_label(attempt.get("queue")),
+            task=attempt["task"],
+        )
+        if not await _abort_running(ref):
+            now = await _store().get_attempt(run_id) or attempt
+            landing = now["state"] == AttemptState.LANDING
+            return JSONResponse(
+                {"error": (
+                    "too late to abort: the work is already landing" if landing
+                    else "this run has already finished"
+                )},
+                status_code=409,
+            )
+        return JSONResponse({"id": run_id, "status": "aborted"})
+
     @app.post("/api/transport")
     async def post_transport(req: TransportRequest) -> JSONResponse:
         if req.action not in _VALID_ACTIONS:
@@ -1108,9 +1156,13 @@ def register_operator_api(
             # "auto" is the default — persisting None lets the store prune the
             # row once neither a pause nor a non-default mode remains.
             await store.set_queue_mode(key, None if req.mode == "auto" else req.mode)
+
         async def _abort_live_attempts(*, only_current: bool = False) -> None:
             """Operator stop: abort every live attempt in the queue; skip: only
-            the one shown as now playing, so a scheduled run beside it goes on —
+            the one shown as now playing, so a scheduled run beside it goes on.
+            A skipped task is held (see ``on_operator_abort``), or the freed
+            worker would take it again instead of the next one; a stopped one
+            is not, because Stop leaves the whole queue paused. Both are
             CAS RUNNING first, then LANDING (a stop cancels mid-land too,
             exactly as before). Phase 8 behavior fix: the attempt is stored
             ABORTED with ``finished_at`` instead of the pre-phase
@@ -1118,11 +1170,14 @@ def register_operator_api(
             emit is unchanged."""
             running = _running_in(key, await store.live_attempts())
             for att in running[:1] if only_current else running:
-                t = on_operator_stop(AttemptRef(
+                ref = AttemptRef(
                     id=att["id"],
                     queue=_queue_from_label(att["queue"]),
                     task=att["task"],
-                ))
+                )
+                if only_current and await _abort_running(ref):
+                    continue
+                t = on_operator_stop(ref)
                 applied = await store.apply_transition(
                     t, expected_status=AttemptState.RUNNING
                 )
@@ -1161,9 +1216,11 @@ def register_operator_api(
         elif req.action == "pause":
             await store.set_queue_pause(key, "operator")
         elif req.action == "stop":
-            await store.set_queue_pause(key, "operator")
+            # The queue stays paused until Play. The workers really stop now,
+            # and would otherwise poll and start the same tasks again at once.
+            if key not in await store.queue_pauses():
+                await store.set_queue_pause(key, "operator")
             await _abort_live_attempts()
-            await store.set_queue_pause(key, None)
         elif req.action == "skip":
             await _abort_live_attempts(only_current=True)
         elif req.action == "select":

@@ -8,13 +8,13 @@ worker subprocess and drives the operator API through:
 * playlist rescan — materialise a queue per workspace repo, hide it, rescan
   again (the hidden queue must stay hidden), unhide it;
 * the main queue — a good task dispatched, paused mid-run, stopped (the
-  attempt is aborted and the worker's late submit is fenced), started again,
+  attempt is aborted and the worker kills the run), started again,
   validated, and squash-landed onto the clone's main; a bad task that errors,
   is retried by the phase-B policy, fails again, and ends quarantined with
   the queue paused (``retry_failed``);
 * the rescanned playlist queue — select it as the focused queue, create a
   simple task and run it to completion; edit/save a task (title + body);
-  run/pause/stop it; disable/enable it while paused and mid-run;
+  run/pause/stop it; abort it and release it; disable/enable it while paused and mid-run;
 * quarantine release — clear the bad task's quarantine, fix its brief via an
   edit, press play, and watch it land.
 
@@ -107,7 +107,12 @@ class SmokeBackend:
             return WorkerResult(returncode=1, error="no SMOKE: directive in brief")
         if sleep_s > 0:
             emit_log(f"smoke backend: sleeping {sleep_s}s\n")
-            time.sleep(sleep_s)
+            deadline = time.monotonic() + sleep_s
+            while time.monotonic() < deadline:
+                if (reason := should_abort()) is not None:
+                    print(f"[smoke-worker] aborted {spec.task}", flush=True)
+                    return WorkerResult(returncode=0, aborted=reason)
+                time.sleep(0.1)
         if action == "fail":
             emit_log("smoke backend: failing as directed\n")
             return WorkerResult(returncode=1, error="smoke: intentional failure")
@@ -288,7 +293,8 @@ def wait_for(
 class Api:
     """Thin operator-API client for the smoke manager."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, worker_log: Path) -> None:
+        self._worker_log = worker_log
         self.http = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10.0)
 
     def get(self, path: str, **params: Any) -> Any:
@@ -332,6 +338,10 @@ class Api:
 
     def runs_for(self, task: str) -> list[dict[str, Any]]:
         return [r for r in self.get("/api/runs") if r.get("task") == task]
+
+    def worker_aborts(self, task: str) -> int:
+        """How often the worker's backend has stopped ``task`` mid-run."""
+        return self._worker_log.read_text().count(f"[smoke-worker] aborted {task}\n")
 
     def landed_run(self, task: str) -> dict[str, Any] | None:
         """The task's completed-and-landed run, if any."""
@@ -437,11 +447,11 @@ def phase_main_lifecycle(api: Api, clone: Path) -> str:
           f"expected operator pause, got {state}")
     check(len(api.leases()) == 1, "pause should not cancel the in-flight lease")
 
-    _step("stop: lease cancelled; the worker's late submit must be fenced")
-    api.transport("stop")
+    _step("stop: lease cancelled, the queue stays paused, the worker kills the run")
+    state = api.transport("stop")
+    check(state["state"] == "paused", f"stop should leave the queue paused, got {state}")
     wait_for("lease cancellation", lambda: api.leases() == [], timeout=5.0)
-    api.transport("pause")  # hold the queue while the doomed run drains
-    time.sleep(SLOW_SLEEP + 1.5)  # backend finishes sleeping, submits, gets 409
+    wait_for("the worker to abort", lambda: api.worker_aborts(good) == 1, timeout=5.0)
 
     _step(f"start again: '{good}' re-runs, validates, and lands")
     api.transport("play")
@@ -537,12 +547,26 @@ def phase_playlist_run_pause_stop(api: Api, task: str) -> None:
     api.transport("stop")
     wait_for("playlist lease cancellation",
              lambda: api.leases_for(TARGET_REPO) == [], timeout=5.0)
-    api.transport("pause")  # hold the queue while the doomed run drains
-    time.sleep(SLOW_SLEEP + 1.5)
+    wait_for("the worker to abort", lambda: api.worker_aborts(task) == 1, timeout=5.0)
     check(api.landed_run(task) is None,
           "the stopped playlist run landed — the fence did not hold")
     check(api.http.get(f"/api/tasks/{task}").status_code == 200,
           "stopped task's brief should stay in the queue")
+
+
+def phase_abort(api: Api, task: str) -> None:
+    """Abort one running task: its worker stops, and does not take it again."""
+    _step(f"abort '{task}': the worker kills it; it is held until Reset")
+    api.transport("play")
+    wait_for(f"'{task}' to start", lambda: api.state()["now_playing"] == task)
+    api.post(f"/api/runs/{api.state()['run_id']}/abort")
+    wait_for("the worker to abort", lambda: api.worker_aborts(task) == 2, timeout=5.0)
+    time.sleep(2.0)  # several poll cycles, with the queue still playing
+    check(api.leases_for(TARGET_REPO) == [], "the aborted task was dispatched again")
+    check(any(b["task"] == task and b["blocked_reason"] == "aborted by operator"
+              for b in api.get("/api/blocked")), "the aborted task is not held")
+    api.transport("pause")
+    api.post(f"/api/tasks/{task}/reset")
 
 
 def phase_disable_enable(api: Api, clone: Path, task: str) -> None:
@@ -614,6 +638,7 @@ def run_scenario(api: Api, workspace: Path) -> None:
     phase_playlist_create_and_run(api, clone)
     task = phase_edit_task(api)
     phase_playlist_run_pause_stop(api, task)
+    phase_abort(api, task)
     phase_disable_enable(api, clone, task)
     phase_clear_quarantine(api, clone, bad)
 
@@ -637,7 +662,7 @@ def orchestrate(keep: bool) -> int:
              "--workspace", str(workspace), "--host", "127.0.0.1", "--port", str(port)],
             logs / "manager.log", workspace,
         )
-        api = Api(port)
+        api = Api(port, logs / "worker.log")
 
         def _manager_ready() -> bool:
             check(manager.poll() is None, "manager subprocess exited early")

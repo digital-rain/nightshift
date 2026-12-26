@@ -126,6 +126,7 @@ from nightshift.task_files import (
     write_artifact,
 )
 from nightshift.transitions import (
+    ABORT_HOLD_REASON,
     on_deadline,
     on_janitor_result,
     on_land_enqueued,
@@ -791,6 +792,11 @@ def register_worker_api(
         leased = {(_queue_from_label(le["queue"]), le["task"]) for le in active}
         blocked_rows = await store.list_blocked()
         blocked = {(_queue_from_label(b["queue"]), b["task"]) for b in blocked_rows}
+        # The operator aborted these: not even the retry path may take them.
+        aborted = {
+            (_queue_from_label(b["queue"]), b["task"])
+            for b in blocked_rows if b.get("blocked_reason") == ABORT_HOLD_REASON
+        }
         # Never dispatch a paused (repo_unavailable), repo-blocked,
         # quarantined (re-execution loop), or failed task.
         blocked |= repo_excluded
@@ -831,7 +837,7 @@ def register_worker_api(
             # retryable until its next_eligible_at elapses.
             retryable = [
                 r for r in [*fm_failed, *db_retryable]
-                if (q, r["task"]) not in backing_off
+                if (q, r["task"]) not in backing_off | aborted
                 and in_lane(task_meta(tasks_root, r["task"], q).get("kind"), body.lane)
             ]
             if not retryable:
@@ -885,6 +891,11 @@ def register_worker_api(
         await _registry().heartbeat(body.worker_id)
         if body.lease_id:
             await _store().heartbeat_attempt(body.lease_id, cfg.cadences.lease_ttl_seconds)
+            # The manager never calls a worker, so this is how it hears that the
+            # operator aborted its run. Per run: a worker can have one per lane.
+            attempt = await _store().get_attempt(body.lease_id)
+            if attempt is not None and attempt["state"] == AttemptState.ABORTED:
+                return JSONResponse({"ok": True, "aborted": True})
         return JSONResponse({"ok": True})
 
     @app.post("/api/worker/runs/{run_id}/events", dependencies=[Depends(_require_secret)])

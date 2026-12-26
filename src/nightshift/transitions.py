@@ -725,6 +725,29 @@ def on_operator_stop(ref: AttemptRef) -> Transition:
     )
 
 
+# The hold an aborted task carries until the operator sets it to Ready.
+ABORT_HOLD_REASON = "aborted by operator"
+
+
+def on_operator_abort(ref: AttemptRef) -> Transition:
+    """Operator abort/skip of one run: RUNNING → ABORTED, with the task held.
+
+    The worker learns of it from its next heartbeat, stops, and polls again at
+    once, so without the hold it would be handed the same task straight back.
+    The hold commits with the CAS, which leaves no gap for a poll. The handler
+    emits the events, as for :func:`on_operator_stop`."""
+    return Transition(
+        ref=ref,
+        fields={"result_line": ABORT_HOLD_REASON},
+        state=AttemptState.ABORTED,
+        effects=TaskEffects(
+            hold=TaskHold(
+                TaskHoldKind.BLOCKED, ABORT_HOLD_REASON, retry_eligible=False,
+            ),
+        ),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Workflow step transitions (spec §6.3–§6.5)
 # --------------------------------------------------------------------------- #
