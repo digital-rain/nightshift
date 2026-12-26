@@ -252,6 +252,62 @@ def test_a_decided_finding_promotes_ready_to_run(workspace: Path) -> None:
         assert task("b") == (False, False), "enabling it is the confirmation"
 
 
+@pytest.mark.parametrize(("body", "line"), [
+    ("**Question:** a or b?\n**Recommended answer:** yes to both.\nMore.", "yes to both."),
+    ("**Decision needed:** which?\n**Answer:** spread `it` evenly.", "spread it evenly."),
+    ("**Question for the operator:** over?\n**Answer: yes, delete it.**\nMore.", "yes, delete it."),
+    ("Which?\n\nRecommendation: keep a.", "keep a."),
+    ("Which?\n\n**Recommended decision**\n\nKeep a.\nMore.", "Keep a."),
+    ("Which?\n\n## Recommended answer\n\nKeep a.", "Keep a."),
+    ("Can it go?\n\nyes, delete the page.", None),
+    ("Answers differ: a and b.\nAnswer both.", None),
+    ("Which?\n**Recommended answer:**\n\n## Evidence\n\nText.", None),
+    ("Which?\n\n## Evidence\n\n**Answer:** the API's reply.", None),
+])
+def test_the_recommended_answer_is_read_from_the_opening(body: str, line: str | None) -> None:
+    assert janitor.recommendation(body) == line
+
+
+def test_accepting_takes_the_recommended_answer(workspace: Path) -> None:
+    ask = "needs_decision: true\n"
+    answer = "**Question:** a or b?\n**Recommended answer:** keep a."
+    with client_for(workspace, Clock()) as client:
+        put(client)
+        find(workspace, *(brief(t, ask).replace("They differ.", answer) for t in "AB"),
+             brief("C", ask), brief("D"))
+
+        def rows() -> dict[str, tuple[bool, str | None]]:
+            found = get(client, "/api/findings")["findings"]
+            return {f["name"]: (f["needs_decision"], f["recommendation"]) for f in found}
+
+        def accept(name: str, **edits: str) -> int:
+            return client.put(
+                f"/api/findings/{name}?queue=", json={**edits, "accept_decision": True}
+            ).status_code
+
+        assert rows() == {
+            "a": (True, "keep a."), "b": (True, "keep a."), "c": (True, None), "d": (False, None),
+        }
+        assert get(client, "/api/findings/a")["recommendation"] == "keep a."
+        before = commits(workspace)
+        assert accept("a") == 200 and commits(workspace) == before + 1
+        assert get(client, "/api/findings/a")["body"] == f"{janitor.ACCEPTED}\n\n{answer}"
+        assert not rows()["a"][0]
+
+        # Nothing open, nothing recommended, or the recommendation edited away.
+        assert [accept("a"), accept("c"), accept("d"), accept("b", body="Hm?")] == [409] * 4
+        assert commits(workspace) == before + 1 and rows()["b"] == (True, "keep a.")
+
+        # Unsaved text from the page is kept.
+        assert accept("b", title="New", body="**Answer:** keep b.") == 200
+        page = get(client, "/api/findings/b")
+        assert page["title"] == "New" and page["body"].endswith("\n\n**Answer:** keep b.")
+
+        client.post("/api/findings/promote?queue=", json={"names": ["a"]})
+        (task,) = (t for t in client.get("/api/queue?queue=").json() if t["task"] == "a")
+        assert (task["disabled"], task["needs_decision"]) == (False, False)
+
+
 def test_a_promoted_finding_runs_as_an_ordinary_task(tmp_path: Path) -> None:
     workspace = build_workspace(tmp_path, tasks={})
     with client_for(workspace, Clock()) as client:

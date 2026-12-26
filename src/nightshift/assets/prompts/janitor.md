@@ -35,6 +35,7 @@ Write it as a task for an agent that has none of your context.
 Give the evidence, the harm and a **Suggested direction**: a direction, not a prescribed diff.
 Say what you could not check.
 When the fix needs a decision from the operator, such as which implementation becomes canonical or a schema or API change, set `needs_decision: true` and open with the question and your recommended answer.
+Label them `**Question:**` and `**Recommended answer:**`, each starting its own line, and make the first line of the answer say what to do: the operator sees that line in the list and can accept it as it stands.
 
 **Survey.**
 If you were asked for a survey, review nothing.

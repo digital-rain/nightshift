@@ -269,6 +269,7 @@ An operator copy in `.nightshift/prompts/` replaces them, as for workflow prompt
 > Give the evidence, the harm and a **Suggested direction**: a direction, not a prescribed diff.
 > Say what you could not check.
 > When the fix needs a decision from the operator, such as which implementation becomes canonical or a schema or API change, set `needs_decision: true` and open with the question and your recommended answer.
+> Label them `**Question:**` and `**Recommended answer:**`, each starting its own line, and make the first line of the answer say what to do: the operator sees that line in the list and can accept it as it stands.
 >
 > **Survey.**
 > If you were asked for a survey, review nothing.
@@ -294,8 +295,10 @@ With auto-promote on it is empty, because nothing is left unpromoted.
 - Dragging puts them where they are dropped.
 - In a playlist sorted by priority, both place them by priority.
 
-**Findings that need a decision** are badged "Needs decision".
-Once the question is answered in the brief, *Decided* on the finding's page, or *Mark as decided* in its row menu, removes the badge and it promotes like any other finding.
+**Findings that need a decision** are badged "Needs decision", and the row shows the first line of the recommended answer, or "no recommendation".
+*Accept decision* in the row menu, or *ACCEPT* on the finding's page, takes that answer: it records the acceptance at the top of the brief, for the agent, and removes the badge.
+It does not promote the finding, and it is not available when the brief recommends nothing.
+Once the operator has written another answer in the brief, *Decided* on the finding's page, or *Mark as decided* in its row menu, removes the badge and it promotes like any other finding.
 One promoted before that, by the operator or by auto-promote, arrives in Up Next disabled and keeps the badge.
 Enabling it is then the operator's confirmation that the question is answered, and removes the badge.
 

@@ -28,7 +28,7 @@ class Node {
   appendChild(kid) { this.children.push(kid); return kid; }
   get firstChild() { return this.children[0] || null; }
   removeChild(kid) { this.children = this.children.filter((c) => c !== kid); }
-  addEventListener() {}
+  addEventListener(type, fn) { (this.on ??= {})[type] = fn; }
   setAttribute(k, v) { this.attrs[k] = v; }
 }
 const textOf = (n) => [n.textContent, ...n.children.map(textOf)].join(" ");
@@ -68,11 +68,16 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
     openActionMenu: (_a, entries) => { state.menu = entries; },
     labeledSegment: (_l, _a, _k, redraw, options) =>
       Object.assign(new Node(), { pick: (t) => { options.find(([x]) => x === t)[2](true); redraw(); } }),
+    clearDetailState: () => {},
+    setView: (view) => { state.view = view; },
+    closeDetailScreen: () => { state.closed = true; },
+    playlistInfoField: (_l, value, id) => Object.assign($(id), { value }),
+    markdownField: (_l, value, id) => Object.assign($(id), { value }),
     metaGrid: (pairs) => Object.assign(new Node(), { textContent: pairs.flat().join(" ") }),
   };
   const api = new Function(...Object.keys(globals), "dragTask", `${ui("findings.js")}
     return { namedQueue, renderFindings, syncFold, toggleFold, selectFinding, findingTargets, findingsKeydown,
-      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn, openFindingMenu, decisionField };`)(...Object.values(globals), null);
+      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn, openFindingMenu, decisionField, openFinding, renderFindingDetail };`)(...Object.values(globals), null);
   return { $, state, api, calls, asked, alerts, store };
 }
 
@@ -113,6 +118,70 @@ test("the row menu marks the selected open questions as decided", async () => {
   h.api.openFindingMenu({}, h.state.findings.findings[2]);
   await h.state.menu.find(([label]) => label === "Mark as decided")[1]();
   assert.deepEqual(h.calls, [["/api/findings/c?queue=", "PUT", { needs_decision: false }]]);
+});
+
+test("a row that needs a decision shows the recommended one under its title", () => {
+  const h = harness([]);
+  h.state.findings.findings = [
+    finding("a", { needs_decision: true, recommendation: "keep a." }),
+    finding("b", { needs_decision: true, recommendation: null }),
+    finding("c", { recommendation: "keep c." }),
+  ];
+  h.api.renderFindings();
+  const lines = h.$("findings").children.map((li) =>
+    li.children.find((c) => c.className === "q-main").children.map((c) => c.textContent));
+  assert.deepEqual(lines, [
+    ["Title a", "keep a.", "src/a.py:1"],
+    ["Title b", "no recommendation", "src/a.py:1"],
+    ["Title c", "src/a.py:1"],
+  ]);
+});
+
+test("the row menu accepts the selected recommendations", async () => {
+  const h = harness([]);
+  h.state.findings.findings = [
+    finding("a", { needs_decision: true, recommendation: "x" }),
+    finding("b", { needs_decision: true, recommendation: null }),
+    finding("c", { needs_decision: true, recommendation: "y" }),
+  ];
+  const labels = () => {
+    h.api.openFindingMenu({}, h.state.findings.findings[0]);
+    return h.state.menu.map(([label]) => label);
+  };
+  h.api.selectFinding("b");
+  assert.deepEqual(labels(), ["Open", "Mark as decided", "Promote", "Remove"]);
+  h.api.selectFinding("a");
+  assert.deepEqual(labels(), ["Open", "Accept decision", "Mark as decided", "Promote", "Remove"]);
+  h.api.selectFinding("b", { extend: true });
+  h.api.selectFinding("c", { extend: true });
+  assert.equal(labels()[1], "Accept decision (2)");
+  await h.state.menu[1][1]();
+  assert.deepEqual(h.calls, ["a", "c"].map((n) =>
+    [`/api/findings/${n}?queue=`, "PUT", { accept_decision: true }]));
+});
+
+test("ACCEPT on the page sends its text, and is disabled with nothing to accept", async () => {
+  const open = async (needs_decision, recommendation, more = {}) => {
+    const h = harness([], { ...more, pages: { "/api/findings/a?queue=": {
+      title: "T", body: "B", recommendation, frontmatter_raw: { needs_decision },
+    } } });
+    h.api.openFinding("a");
+    await h.api.renderFindingDetail();
+    const actions = h.$("detail-screen-body").children.at(-1);
+    return { ...h, accept: actions.children.find((c) => c.textContent === "ACCEPT") };
+  };
+  assert.equal((await open(undefined, "x")).accept.disabled, true);
+  assert.equal((await open(true, null)).accept.disabled, true);
+  const h = await open(true, "x");
+  assert.equal(h.accept.disabled, false);
+  h.$("finding-body").value = "Edited";
+  await h.accept.on.click();
+  assert.deepEqual(h.calls,
+    [["/api/findings/a?queue=", "PUT", { title: "T", body: "Edited", accept_decision: true }]]);
+  assert.equal(h.state.closed, true);
+  const refused = await open(true, "x", { answer: { ok: false, data: { error: "no" } } });
+  await refused.accept.on.click();
+  assert.deepEqual([refused.alerts, refused.state.closed], [["no"], undefined]);
 });
 
 test("the finding page's Decision control can be set and unset", () => {

@@ -62,6 +62,16 @@ LIMITS = {
 REPORT_MAX_BYTES = 256 * 1024
 _RECORDED_KEPT = 50
 _LOCATION = re.compile(r"\S.*:\d+(-\d+)?")
+# The label before the answer a brief recommends, bold or as a heading. The
+# prompt asks for "Recommended answer"; older briefs also say just "Answer".
+_RECOMMENDED = re.compile(
+    r"(?:#+\s+)?[*_]*(?:recommended\s+(?:answer|decision)|recommendation|answer)"
+    r"[*_]*(?:\s*:|\s*$)[*_]*\s*(?P<text>.*)",
+    re.IGNORECASE,
+)
+ACCEPTED = (
+    "**Decision:** the operator accepted the recommended answer below. Proceed with it."
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -446,6 +456,22 @@ def _locations(meta: dict[str, Any]) -> list[str]:
     return [p.strip() for p in str(meta.get("locations") or "").split(",") if p.strip()]
 
 
+def recommendation(body: str) -> str | None:
+    """The first line of the answer a brief recommends to its own question, as
+    plain text, or None. It is part of the opening, before the first section."""
+    labelled = False
+    for line in body.splitlines():
+        line = line.strip()
+        if not labelled:
+            if match := _RECOMMENDED.match(line):
+                labelled, line = True, match["text"]
+        if line.startswith("#"):
+            return None
+        if labelled and (text := re.sub(r"\*\*|__|`", "", line).strip()):
+            return text
+    return None
+
+
 def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
     """The findings that wait for the operator, in order."""
     index = _index(tasks_root, tasks_rel)
@@ -453,13 +479,14 @@ def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
     latest = (index.get("last_run") or {}).get("task")
     out = []
     for path in (tasks_root / _findings_rel(tasks_rel)).glob("*.md"):
-        meta = split_frontmatter(path.read_text(errors="replace"))[0]
+        meta, body = split_frontmatter(path.read_text(errors="replace"))
         found_by = str(meta.get(FOUND_BY) or "")
         out.append({
             "name": path.stem,
             "title": resolve_title(path.stem, meta),
             "locations": _locations(meta),
             "needs_decision": meta.get("needs_decision") is True,
+            "recommendation": recommendation(body),
             "thermo": meta.get("thermo") is True,
             FOUND_BY: found_by,
             "found_at": str(meta.get("found_at") or ""),
@@ -478,17 +505,22 @@ def removed_count(tasks_root: Path, tasks_rel: str = "main") -> int:
 
 
 def read_finding(tasks_root: Path, tasks_rel: str, name: str) -> dict[str, Any]:
-    """One finding in :func:`read_task`'s shape, for the task page."""
+    """One finding in :func:`read_task`'s shape, for the task page, with the
+    :func:`recommendation` of its brief."""
     _finding_path(tasks_root, tasks_rel, name)
-    return read_task(tasks_root, name, _findings_rel(tasks_rel), config_rel=tasks_rel)
+    task = read_task(tasks_root, name, _findings_rel(tasks_rel), config_rel=tasks_rel)
+    return {**task, "recommendation": recommendation(task["body"])}
 
 
 def edit_finding(
     tasks_root: Path, tasks_rel: str, name: str, *, title: str | None = None,
     body: str | None = None, needs_decision: bool | None = None,
+    accept_decision: bool = False,
 ) -> None:
     """Change what is given. ``needs_decision=False`` says the operator has
-    answered the brief's question, so the finding promotes like any other."""
+    answered the brief's question, so the finding promotes like any other.
+    ``accept_decision`` answers it with the brief's own recommendation, and says
+    so in the brief for the agent that will work on it."""
     path = _finding_path(tasks_root, tasks_rel, name)
     changes: dict[str, object | None] = {}
     if title is not None:
@@ -497,6 +529,15 @@ def edit_finding(
         changes["body"] = body
     if needs_decision is not None:
         changes["needs_decision"] = True if needs_decision else None
+    if accept_decision:
+        current = read_finding(tasks_root, tasks_rel, name)
+        text = current["body"] if body is None else body.strip()
+        if current["frontmatter_raw"].get("needs_decision") is not True:
+            raise ValueError("this finding has no open decision")
+        if recommendation(text) is None:
+            raise ValueError("the brief recommends no answer to accept")
+        changes["body"] = f"{ACCEPTED}\n\n{text}"
+        changes["needs_decision"] = None
     path.write_text(rewrite_brief(path.read_text(errors="replace"), changes))
 
 

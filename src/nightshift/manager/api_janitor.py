@@ -62,6 +62,8 @@ class FindingUpdate(BaseModel):
     title: str | None = None
     body: str | None = None
     needs_decision: bool | None = None
+    # Answer the brief's question with what it recommends.
+    accept_decision: bool = False
 
 
 _NOT_SETTINGS = {"on", "schedule", "timezone", "new_inventory", "delete_failed_run"}
@@ -395,4 +397,6 @@ def register_janitor_api(
             )
         except FileNotFoundError:
             return _error("finding not found", 404)
+        except ValueError as exc:
+            return _error(str(exc), 409)
         return JSONResponse({"name": name})

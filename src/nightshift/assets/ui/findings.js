@@ -172,11 +172,21 @@ function smallBadge(text, title, cls = "") {
 
 function decisionBadge() {
   return smallBadge("Needs decision",
-    "The brief asks a question. Answer it there, then mark it as decided.", "schedule-attention");
+    "The brief asks a question. Accept its recommended answer, or write your own there "
+    + "and mark it as decided.", "schedule-attention");
 }
 
 function thermoBadge() {
   return smallBadge("Thermo", "Found by the second, stricter review");
+}
+
+// The first line of the answer the brief recommends, under the row's title.
+function recommendationLine(text) {
+  const line = document.createElement("div");
+  line.className = `finding-answer${text ? "" : " none"}`;
+  line.textContent = text || "no recommendation";
+  line.title = text ? `Recommended decision: ${text}` : "The brief recommends no answer to its question";
+  return line;
 }
 
 function findingRow(item) {
@@ -213,7 +223,9 @@ function findingRow(item) {
   const where = document.createElement("div");
   where.className = "q-file";
   where.textContent = item.locations.join(", ");
-  main.append(title, where);
+  main.append(title);
+  if (item.needs_decision) main.append(recommendationLine(item.recommendation));
+  main.append(where);
   li.append(grip, main);
 
   if (item.new) li.append(smallBadge("New", "From the latest run", "now"));
@@ -239,13 +251,16 @@ function findingRow(item) {
 function openFindingMenu(anchor, item) {
   const targets = findingTargets();
   const suffix = targets.length > 1 ? ` (${targets.length})` : "";
-  const open = state.findings.findings
-    .filter((f) => f.needs_decision && targets.includes(f.name)).map((f) => f.name);
+  const undecided = state.findings.findings
+    .filter((f) => f.needs_decision && targets.includes(f.name));
+  const open = undecided.map((f) => f.name);
+  const answered = undecided.filter((f) => f.recommendation).map((f) => f.name);
+  const entry = (label, names, act) => (names.length
+    ? [[`${label}${names.length > 1 ? ` (${names.length})` : ""}`, () => act(names)]] : []);
   openActionMenu(anchor, [
     ["Open", () => openFinding(item.name)],
-    ...(open.length
-      ? [[`Mark as decided${open.length > 1 ? ` (${open.length})` : ""}`, () => markDecided(open)]]
-      : []),
+    ...entry("Accept decision", answered, acceptDecisions),
+    ...entry("Mark as decided", open, markDecided),
     [`Promote${suffix}`, () => promoteFindings(targets)],
     [`Remove${suffix}`, () => removeFindings(targets)],
   ]);
@@ -270,6 +285,24 @@ async function markDecided(names, queue = state.activePlaylist) {
     if (!ok) { alert((data && data.error) || "could not mark as decided"); break; }
   }
   await loadQueue();
+}
+
+// Answer the brief's question with what it recommends; the brief then says so.
+// `edits` is unsaved text from the finding's page, saved with it.
+async function acceptDecisions(names, queue = state.activePlaylist, edits = {}) {
+  let accepted = true;
+  for (const name of names) {
+    const { ok, data } = await sendJSON(
+      `/api/findings/${encodeURIComponent(name)}${namedQueue(queue)}`, "PUT",
+      { ...edits, accept_decision: true });
+    if (!ok) {
+      alert((data && data.error) || "could not accept the decision");
+      accepted = false;
+      break;
+    }
+  }
+  await loadQueue();
+  return accepted;
 }
 
 async function removeFindings(names, queue = state.activePlaylist) {
@@ -385,7 +418,8 @@ function decisionField(onChange) {
     const note = document.createElement("div");
     note.className = "ctl-note";
     note.textContent = undecided
-      ? "The brief asks a question. Answer it there, then choose Decided. Until then it is promoted disabled."
+      ? "The brief asks a question. ACCEPT its recommended answer, or write your own there and choose Decided. "
+        + "Until then it is promoted disabled."
       : "It will be promoted ready to run.";
     wrap.append(labeledSegment("Decision", "Decision", false, draw, [
       ["Needs decision", () => undecided, set(true)],
@@ -456,11 +490,18 @@ async function renderFindingDetail() {
     });
     return b;
   };
+  const accept = button("ACCEPT", "", () => acceptDecisions([open.name], open.queue,
+    { title: $("finding-title").value, body: $("finding-body").value }));
+  accept.disabled = !meta.needs_decision || !brief.recommendation;
+  accept.title = !meta.needs_decision ? "No decision is required"
+    : brief.recommendation ? `Accept the recommended decision: ${brief.recommendation}`
+      : "The brief recommends no answer to its question";
   const actions = document.createElement("div");
   actions.className = "detail-actions";
   actions.append(
     button("Remove", "danger", () => removeFindings([open.name], open.queue)),
     err,
+    accept,
     button("Promote", "", async () =>
       await save() && promoteFindings([open.name], { queue: open.queue })),
     button("Save", "primary", async () => {
