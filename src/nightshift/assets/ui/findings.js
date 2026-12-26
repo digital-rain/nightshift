@@ -80,6 +80,13 @@ function findingTargets() {
   return chosen.length ? chosen : names;
 }
 
+// What the header's Promote moves: the selection as it is, since picking a row is
+// a choice, but of the whole list only what does not wait for a decision.
+function promotable() {
+  if (state.selectedFindings.size) return findingTargets();
+  return state.findings.findings.filter((f) => !f.needs_decision).map((f) => f.name);
+}
+
 // Keys while findings are selected. True when the key was used here.
 function findingsKeydown(e) {
   if (state.view !== "queue" || !state.selectedFindings.size) return false;
@@ -113,9 +120,21 @@ function renderFindingsNow() {
   $("findings-empty").hidden = findings.length > 0;
   $("findings-empty").textContent = findingsEmptyText(state.findings);
   const n = state.selectedFindings.size;
-  $("findings-promote").textContent = n ? `Promote (${n})` : "Promote all";
+  const targets = findingTargets();
+  const waiting = findings.filter((f) => f.needs_decision && targets.includes(f.name));
+  const unanswered = waiting.filter((f) => !f.recommendation).length;
+  const promote = $("findings-promote"), accept = $("findings-accept-promote");
+  promote.textContent = n ? `Promote (${n})` : "Promote all";
+  promote.title = n || !waiting.length ? "Move to the end of UP NEXT"
+    : `Move to the end of UP NEXT, except the ${waiting.length} waiting for a decision`;
+  promote.disabled = !promotable().length;
+  accept.textContent = n ? `Accept and Promote (${n})` : "Accept and Promote all";
+  accept.disabled = waiting.length === unanswered;
+  accept.title = accept.disabled ? "No recommended decision to accept"
+    : "Accept the recommended decisions, and move to the end of UP NEXT"
+      + (unanswered ? `. ${unanswered} with no recommendation will stay here` : "");
   $("findings-remove").textContent = n ? `Remove (${n})` : "Clear all";
-  $("findings-promote").disabled = $("findings-remove").disabled = !findings.length;
+  $("findings-remove").disabled = !findings.length;
   syncRunButton(state.findings.timing);
   syncFold("findings");
 }
@@ -282,6 +301,15 @@ async function promoteFindings(names, { before = null, queue = state.activePlayl
   return ok;
 }
 
+// The header's button: the whole list or selection in one step on the server,
+// which leaves behind what has no recommendation to accept.
+async function acceptAndPromoteAll(names) {
+  const { ok, data } = await sendJSON(
+    `/api/findings/accept-and-promote${namedQueue()}`, "POST", { names });
+  if (!ok) alert((data && data.error) || "could not accept and promote");
+  await loadQueue();
+}
+
 // The brief's question is answered: drop the tag, so it promotes ready to run.
 async function markDecided(names, queue = state.activePlaylist) {
   for (const name of names) {
@@ -395,7 +423,8 @@ function wireFindings() {
   $("queue-fold").addEventListener("click", () => toggleFold("next"));
   $("findings-fold").addEventListener("click", () => toggleFold("findings"));
   $("findings-run").addEventListener("click", runJanitorNow);
-  $("findings-promote").addEventListener("click", () => promoteFindings(findingTargets()));
+  $("findings-promote").addEventListener("click", () => promoteFindings(promotable()));
+  $("findings-accept-promote").addEventListener("click", () => acceptAndPromoteAll(findingTargets()));
   $("findings-remove").addEventListener("click", () => removeFindings(findingTargets()));
   acceptFindings($("findings"), (e) => dropSpot(e, "finding"), (moved, spot) => {
     const names = state.findings.findings.map((f) => f.name);

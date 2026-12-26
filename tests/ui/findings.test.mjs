@@ -77,7 +77,7 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
   };
   const api = new Function(...Object.keys(globals), "dragTask", `${ui("findings.js")}
     return { namedQueue, renderFindings, syncFold, toggleFold, selectFinding, findingTargets, findingsKeydown,
-      findingsEmptyText, promoteFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn, openFindingMenu, decisionField, openFinding, renderFindingDetail };`)(...Object.values(globals), null);
+      findingsEmptyText, promoteFindings, promotable, wireFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn, openFindingMenu, decisionField, openFinding, renderFindingDetail };`)(...Object.values(globals), null);
   return { $, state, api, calls, asked, alerts, store };
 }
 
@@ -225,6 +225,35 @@ test("the buttons act on the selection, or on everything", () => {
   assert.equal(h.$("findings-promote").textContent, "Promote (2)");
   assert.equal(h.$("findings-remove").textContent, "Remove (2)");
   assert.deepEqual(h.api.findingTargets(), ["a", "c"], "in list order, not click order");
+});
+
+test("Promote all leaves what waits for a decision; Accept and Promote all sends everything", async () => {
+  const h = harness([]);
+  const [promote, accept] = ["findings-promote", "findings-accept-promote"].map(h.$);
+  h.state.findings.findings = [
+    finding("a"), finding("b", { needs_decision: true, recommendation: "x" }),
+    finding("c", { needs_decision: true, recommendation: null }),
+  ];
+  h.api.wireFindings();
+  h.api.renderFindings();
+  assert.match(promote.title, /except the 2 waiting/);
+  assert.match(accept.title, /1 with no recommendation will stay/);
+  await promote.on.click();
+  await accept.on.click();
+  assert.deepEqual(h.calls, [
+    ["/api/findings/promote?queue=", "POST", { names: ["a"], before: null }],
+    ["/api/findings/accept-and-promote?queue=", "POST", { names: ["a", "b", "c"] }],
+  ]);
+
+  h.api.selectFinding("c");
+  assert.deepEqual(h.api.promotable(), ["c"], "a chosen finding is promoted as it is");
+  assert.equal(accept.textContent, "Accept and Promote (1)");
+  assert.deepEqual([promote.disabled, accept.disabled], [false, true]);
+
+  h.state.selectedFindings.clear();
+  h.state.findings.findings.shift();
+  h.api.renderFindings();
+  assert.deepEqual([promote.disabled, accept.disabled], [true, false], "all wait");
 });
 
 test("selecting a finding clears the task selection", () => {

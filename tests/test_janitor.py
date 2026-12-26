@@ -468,6 +468,28 @@ def test_auto_promote_leaves_nothing_waiting(found: Path) -> None:
     assert disabled == {"two", "four"}
 
 
+def test_accept_and_promote_leaves_only_what_has_no_recommendation(found: Path) -> None:
+    ask = brief("Four", needs_decision="true") + "\n**Recommended answer:** keep it.\n"
+    record(found, ask, ask.replace("Four", "Five"), run="r2")
+    assert janitor.accept_and_promote(found, REL, ["two", "one", "four"]) == ["one", "four"]
+    assert names(found) == ["two", "three", "five"]
+    task = read_task(found, "four", REL)
+    assert not task["disabled"] and not task.get("needs_decision")
+    assert task["body"].startswith(janitor.ACCEPTED)
+
+
+def test_auto_promote_accepts_what_is_recommended(found: Path) -> None:
+    ask = brief("Four", needs_decision="true") + "\n**Recommended answer:** keep it.\n"
+    record(found, ask, run="r2")
+    janitor.save_settings(found, REL, {"auto_promote": True}, now=NOW)
+    record(found, ask.replace("Four", "Five"), run="r3")
+    assert names(found) == []
+    tasks = {t["task"]: t["disabled"] for t in list_queue(found, REL)}
+    assert not tasks["four"] and not tasks["five"] and tasks["two"]
+    for name in ("four", "five"):
+        assert read_task(found, name, REL)["body"].count(janitor.ACCEPTED) == 1
+
+
 def test_filed_work_covers_every_playlist_on_the_repo(found: Path) -> None:
     for name, repo in (("night", "longitude"), ("site", "website")):
         (found / name).mkdir()

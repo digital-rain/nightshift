@@ -304,7 +304,9 @@ With auto-promote on it is empty, because nothing is left unpromoted.
 
 **Promoting** moves the finding to the playlist as an ordinary task and records the run that found it.
 
-- *Promote* and *Promote all* add tasks at the end of a manually ordered playlist, keeping their FINDINGS order.
+- *Promote all* leaves out the findings that wait for a decision. *Promote* on chosen findings takes them too.
+- *Accept and Promote all* accepts every recommended answer first, so only findings whose brief recommends nothing stay.
+- These add tasks at the end of a manually ordered playlist, keeping their FINDINGS order.
 - Dragging puts them where they are dropped.
 - In a playlist sorted by priority, both place them by priority.
 
@@ -313,7 +315,7 @@ With auto-promote on it is empty, because nothing is left unpromoted.
 It does not promote the finding; *Accept and Promote*, in both places, does both.
 Neither is available when the brief recommends nothing.
 Once the operator has written another answer in the brief, *Decided* on the finding's page, or *Mark as decided* in its row menu, removes the badge and it promotes like any other finding.
-One promoted before that, by the operator or by auto-promote, arrives in Up Next disabled and keeps the badge.
+One promoted before that, by the operator or, when its brief recommends nothing, by auto-promote, arrives in Up Next disabled and keeps the badge.
 Enabling it is then the operator's confirmation that the question is answered, and removes the badge.
 
 **Removing** deletes the finding and remembers its title and locations, so later runs do not report it again.
@@ -321,8 +323,8 @@ Enabling it is then the operator's confirmation that the question is answered, a
 *Forget removed findings* on the info page empties that memory.
 The deleted text stays in the tasks repo's history.
 
-**Auto-promote** promotes everything a run reports, in the same commit that records it.
-Turning it on also promotes the findings already waiting, in the same commit as the setting, so that nothing is left unpromoted.
+**Auto-promote** accepts the recommended answers and promotes everything a run reports, in the same commit that records it.
+Turning it on does the same for the findings already waiting, in the same commit as the setting, so that nothing is left unpromoted.
 The switch states how many that is before it is turned on.
 Turning it off affects only later runs.
 
@@ -339,7 +341,7 @@ The page has two collapsible sections, UP NEXT and FINDINGS.
 **The FINDINGS section.**
 
 - Rows look and select like task rows: click, shift-click, and the "…" menu with *Open*, *Promote* and *Remove*.
-- With rows selected, the header shows *Promote (n)* and *Remove (n)*. Otherwise it shows *Promote all* and *Clear all*.
+- With rows selected, the header shows *Promote (n)*, *Accept and Promote (n)* and *Remove (n)*. Otherwise it shows *Promote all*, *Accept and Promote all* and *Clear all*.
 - Beside them, *Run now* starts a run; while one is in the queue it says so instead.
 - Only one section has a selection at a time, so Delete never acts on both.
 - Dragging within the section reorders it. Dragging a selected row moves the whole selection.
@@ -384,6 +386,7 @@ All endpoints take the existing `?queue=` parameter.
 | `GET /api/findings` | Findings in order |
 | `PUT /api/findings/order` | Reorder |
 | `POST /api/findings/promote` | Promote the named findings, or all, optionally before a given task |
+| `POST /api/findings/accept-and-promote` | Accept the recommended answers of the named findings, and promote those that then wait for no decision |
 | `POST /api/findings/remove` | Remove the named findings, or all |
 | `GET`, `PUT /api/findings/{name}` | Read or edit one finding |
 
@@ -423,7 +426,7 @@ Sniffer tasks already in the playlist stay as they are.
 | Embargo | A separate folder | A `disabled` or `embargoed` flag in Up Next: one missed check would run the task, and it would mix with tasks the operator disabled |
 | Who picks the row and dates it | The manager | The agent, as in the sniffer: it can skip, repeat or misdate a row |
 | Earlier findings when a new run reports | Kept until the operator promotes or removes them, with the latest marked (operator) | Replaced: loses unread findings for a full pass |
-| Findings that need a decision, with auto-promote on | Promoted, disabled (operator: nothing stays unpromoted) | Held in FINDINGS: the operator would have two places to check. Promoted enabled: a worker would start before the question is answered |
+| Findings that need a decision, with auto-promote on | Recommended answer accepted and promoted enabled (operator, 2026-12-26); with no recommendation, promoted disabled (operator: nothing stays unpromoted) | Held in FINDINGS: the operator would have two places to check. Promoted enabled with no answer: a worker would start before the question is answered |
 | Findings waiting when auto-promote is turned on | Promoted at once | Left waiting: FINDINGS would hold unpromoted findings while auto-promote is on |
 | Removed findings | Remembered | Forgotten: the next sweep of that row reports them again |
 | Form | A schedule with its own page section | An `evergreen` workflow ending in a `split` step, the "recurring dispatcher" of the workflows spec: no embargo, no inventory, and its split step has the one-machine limit in §3. A shipped schedule template: could not hold findings back or manage an inventory |
@@ -458,9 +461,9 @@ The first two are committed to the tasks repo, and the third is shared with work
 9. Several findings can be selected and promoted together, and keep their order.
 10. A finding dragged between two tasks in a manually ordered UP NEXT lands there and stays there after a reload.
 11. Findings can be reordered, and the order survives a reload.
-12. *Promote all* empties FINDINGS into UP NEXT, and *Clear all* empties it after a confirmation.
+12. *Promote all* moves every finding that does not wait for a decision to UP NEXT; *Accept and Promote all* also those with a recommended answer. *Clear all* empties FINDINGS after a confirmation.
 13. A removed finding is not reported again when its row is next reviewed.
-14. With auto-promote on, every new finding goes straight to UP NEXT, and those that need a decision arrive disabled. Turning it on also promotes the findings already waiting, so FINDINGS is empty.
+14. With auto-promote on, every new finding goes straight to UP NEXT, with its recommended answer accepted; those that need a decision and recommend none arrive disabled. Turning it on also promotes the findings already waiting, so FINDINGS is empty.
 15. Changing the schedule, areas per run, findings per run or priority on the info page affects the next run.
 16. Changing *Janitor model* in Settings → Models changes the model of the next dispatched run, including one already waiting.
 17. A failed run pauses the Janitor, and the info page links to it and offers *Resume*.

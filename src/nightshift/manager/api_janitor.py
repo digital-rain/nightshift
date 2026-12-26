@@ -364,6 +364,17 @@ def register_janitor_api(
             return _error(str(exc), 409)
         return JSONResponse({"tasks": tasks})
 
+    @app.post("/api/findings/accept-and-promote")
+    async def accept_and_promote_findings(
+        body: FindingNames, queue: str | None = None
+    ) -> JSONResponse:
+        tasks = await _schedules.write(
+            _resolve_queue(queue),
+            f"nightshift: accept and promote {len(body.names)} finding(s)",
+            lambda rel: janitor.accept_and_promote(tasks_root, rel, body.names),
+        )
+        return JSONResponse({"tasks": tasks})
+
     @app.post("/api/findings/remove")
     async def remove_findings(
         body: FindingNames, queue: str | None = None

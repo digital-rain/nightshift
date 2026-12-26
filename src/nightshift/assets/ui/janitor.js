@@ -268,7 +268,8 @@ function paintJanitor(page) {
   const auto = janitorField("Auto-promote", labeledSegment("", "Auto-promote", false, rerender, [
     ["Yes", () => draft.auto_promote, () => { draft.auto_promote = true; }],
     ["No", () => !draft.auto_promote, () => { draft.auto_promote = false; }],
-  ]));
+  ]), janitorNote(
+    "Moves every finding to UP NEXT and accepts the recommended decisions, so workers start on them without you. One that needs a decision but recommends none arrives disabled."));
   const waiting = data.open.findings;
   if (waiting && !data.settings.auto_promote) {
     auto.append(janitorNote(

@@ -604,8 +604,26 @@ def promote(
     return created
 
 
+def _accept_recommended(tasks_root: Path, tasks_rel: str, names: list[str]) -> None:
+    """Accept the recommended answer of each named finding that has one open."""
+    for finding in _take(tasks_root, tasks_rel, names):
+        if finding["needs_decision"] and finding["recommendation"]:
+            edit_finding(tasks_root, tasks_rel, finding["name"], accept_decision=True)
+
+
+def accept_and_promote(tasks_root: Path, tasks_rel: str, names: list[str]) -> list[str]:
+    """Accept what the briefs recommend and promote. A finding that still needs
+    a decision, because its brief recommends nothing, stays in FINDINGS."""
+    _accept_recommended(tasks_root, tasks_rel, names)
+    ready = [f["name"] for f in _take(tasks_root, tasks_rel, names) if not f["needs_decision"]]
+    return promote(tasks_root, tasks_rel, ready)
+
+
 def promote_all(tasks_root: Path, tasks_rel: str) -> list[str]:
+    """Auto-promote: accept what the briefs recommend and leave nothing in
+    FINDINGS. One whose brief recommends nothing arrives disabled."""
     names = [f["name"] for f in findings(tasks_root, tasks_rel)]
+    _accept_recommended(tasks_root, tasks_rel, names)
     return promote(tasks_root, tasks_rel, names)
 
 

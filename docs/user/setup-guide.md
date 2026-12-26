@@ -182,9 +182,10 @@ Its first run lists what is worth reviewing in the repository. Each later run re
 
 What it finds waits under *FINDINGS* on Up Next, and stays there until you act on it.
 *Promote* or drag a finding to UP NEXT to make it an ordinary task, or remove it, and the Janitor will not report it again.
-With *Auto-promote* on, findings go straight to UP NEXT. Those that need a decision from you arrive disabled.
+With *Auto-promote* on, findings go straight to UP NEXT with their recommended answers accepted. Those that need a decision and recommend none arrive disabled.
 A finding tagged *Needs decision* opens with a question, and its row shows the recommended answer.
 *Accept decision* in its menu, or *ACCEPT* on its page, takes that answer, and *Accept and Promote* also moves the finding to UP NEXT. To give another, write it in the brief and choose *Decided*. Either way it then promotes like the others.
+*Promote all* leaves out findings that wait for a decision; *Accept and Promote all* accepts every recommended answer and moves those too.
 
 The schedule, the number of areas and findings per run and the inventory are on the same page.
 Each run reviews its areas three times: once for drift, hidden faults and weak tests, then a stricter *Thermo review* for correctness, security and structure, then a *Cleanup review* for code to delete, merge, simplify or split.

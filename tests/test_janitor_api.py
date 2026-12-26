@@ -308,6 +308,22 @@ def test_accepting_takes_the_recommended_answer(workspace: Path) -> None:
         assert (task["disabled"], task["needs_decision"]) == (False, False)
 
 
+def test_accept_and_promote_is_one_commit(workspace: Path) -> None:
+    ask = "needs_decision: true\n"
+    with client_for(workspace, Clock()) as client:
+        put(client)
+        find(workspace, brief("A", ask).replace("They differ.", "**Recommended answer:** a."),
+             brief("B", ask), brief("C"))
+        before = commits(workspace)
+        done = client.post(
+            "/api/findings/accept-and-promote?queue=", json={"names": ["a", "b", "c", "gone"]}
+        )
+        assert done.json() == {"tasks": ["a", "c"]} and commits(workspace) == before + 1
+        assert names(client) == ["b"]
+        disabled = {t["task"]: t["disabled"] for t in client.get("/api/queue?queue=").json()}
+        assert (disabled["a"], disabled["c"]) == (False, False)
+
+
 def test_a_promoted_finding_runs_as_an_ordinary_task(tmp_path: Path) -> None:
     workspace = build_workspace(tmp_path, tasks={})
     with client_for(workspace, Clock()) as client:
