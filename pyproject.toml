@@ -48,6 +48,9 @@ testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 asyncio_mode = "auto"
 addopts = "-q"
+# Most tests build git repos, so a kept run is ~80,000 inodes and a few fill a
+# tmpfs /tmp. Keep only the directories of tests that failed.
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 src = ["src", "tests"]
