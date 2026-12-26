@@ -310,7 +310,8 @@ With auto-promote on it is empty, because nothing is left unpromoted.
 
 **Findings that need a decision** are badged "Needs decision", and the row shows the first line of the recommended answer, or "no recommendation".
 *Accept decision* in the row menu, or *ACCEPT* on the finding's page, takes that answer: it records the acceptance at the top of the brief, for the agent, and removes the badge.
-It does not promote the finding, and it is not available when the brief recommends nothing.
+It does not promote the finding; *Accept and Promote*, in both places, does both.
+Neither is available when the brief recommends nothing.
 Once the operator has written another answer in the brief, *Decided* on the finding's page, or *Mark as decided* in its row menu, removes the badge and it promotes like any other finding.
 One promoted before that, by the operator or by auto-promote, arrives in Up Next disabled and keeps the badge.
 Enabling it is then the operator's confirmation that the question is answered, and removes the badge.

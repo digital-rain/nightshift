@@ -265,6 +265,7 @@ function openFindingMenu(anchor, item) {
   openActionMenu(anchor, [
     ["Open", () => openFinding(item.name)],
     ...entry("Accept decision", answered, acceptDecisions),
+    ...entry("Accept and Promote", answered, acceptAndPromote),
     ...entry("Mark as decided", open, markDecided),
     [`Promote${suffix}`, () => promoteFindings(targets)],
     [`Remove${suffix}`, () => removeFindings(targets)],
@@ -308,6 +309,14 @@ async function acceptDecisions(names, queue = state.activePlaylist, edits = {}) 
   }
   await loadQueue();
   return accepted;
+}
+
+// True once accepted: if only the promotion is refused, the finding waits in
+// FINDINGS as decided, and there is nothing left to accept.
+async function acceptAndPromote(names, queue = state.activePlaylist, edits = {}) {
+  if (!await acceptDecisions(names, queue, edits)) return false;
+  await promoteFindings(names, { queue });
+  return true;
 }
 
 async function removeFindings(names, queue = state.activePlaylist) {
@@ -495,10 +504,12 @@ async function renderFindingDetail() {
     });
     return b;
   };
-  const accept = button("ACCEPT", "", () => acceptDecisions([open.name], open.queue,
-    { title: $("finding-title").value, body: $("finding-body").value }));
-  accept.disabled = !meta.needs_decision || !brief.recommendation;
-  accept.title = !meta.needs_decision ? "No decision is required"
+  const accepting = (act) => () => act([open.name], open.queue,
+    { title: $("finding-title").value, body: $("finding-body").value });
+  const accept = button("ACCEPT", "", accepting(acceptDecisions));
+  const acceptPromote = button("Accept and Promote", "", accepting(acceptAndPromote));
+  accept.disabled = acceptPromote.disabled = !meta.needs_decision || !brief.recommendation;
+  accept.title = acceptPromote.title = !meta.needs_decision ? "No decision is required"
     : brief.recommendation ? `Accept the recommended decision: ${brief.recommendation}`
       : "The brief recommends no answer to its question";
   const actions = document.createElement("div");
@@ -507,6 +518,7 @@ async function renderFindingDetail() {
     button("Remove", "danger", () => removeFindings([open.name], open.queue)),
     err,
     accept,
+    acceptPromote,
     button("Promote", "", async () =>
       await save() && promoteFindings([open.name], { queue: open.queue })),
     button("Save", "primary", async () => {

@@ -151,13 +151,18 @@ test("the row menu accepts the selected recommendations", async () => {
   h.api.selectFinding("b");
   assert.deepEqual(labels(), ["Open", "Mark as decided", "Promote", "Remove"]);
   h.api.selectFinding("a");
-  assert.deepEqual(labels(), ["Open", "Accept decision", "Mark as decided", "Promote", "Remove"]);
+  assert.deepEqual(labels(), ["Open", "Accept decision", "Accept and Promote", "Mark as decided", "Promote", "Remove"]);
   h.api.selectFinding("b", { extend: true });
   h.api.selectFinding("c", { extend: true });
   assert.equal(labels()[1], "Accept decision (2)");
   await h.state.menu[1][1]();
   assert.deepEqual(h.calls, ["a", "c"].map((n) =>
     [`/api/findings/${n}?queue=`, "PUT", { accept_decision: true }]));
+  h.calls.length = 0;
+  await h.state.menu.find(([label]) => label === "Accept and Promote (2)")[1]();
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(h.calls[2],
+    ["/api/findings/promote?queue=", "POST", { names: ["a", "c"], before: null }]);
 });
 
 test("ACCEPT on the page sends its text, and is disabled with nothing to accept", async () => {
@@ -168,7 +173,8 @@ test("ACCEPT on the page sends its text, and is disabled with nothing to accept"
     h.api.openFinding("a");
     await h.api.renderFindingDetail();
     const actions = h.$("detail-screen-body").children.at(-1);
-    return { ...h, accept: actions.children.find((c) => c.textContent === "ACCEPT") };
+    const button = (text) => actions.children.find((c) => c.textContent === text);
+    return { ...h, accept: button("ACCEPT"), both: button("Accept and Promote") };
   };
   assert.equal((await open(undefined, "x")).accept.disabled, true);
   assert.equal((await open(true, null)).accept.disabled, true);
@@ -182,6 +188,20 @@ test("ACCEPT on the page sends its text, and is disabled with nothing to accept"
   const refused = await open(true, "x", { answer: { ok: false, data: { error: "no" } } });
   await refused.accept.on.click();
   assert.deepEqual([refused.alerts, refused.state.closed], [["no"], undefined]);
+
+  assert.equal((await open(undefined, "x")).both.disabled, true);
+  assert.equal((await open(true, null)).both.disabled, true);
+  const both = await open(true, "x");
+  await both.both.on.click();
+  assert.deepEqual(both.calls, [
+    ["/api/findings/a?queue=", "PUT", { title: "T", body: "B", accept_decision: true }],
+    ["/api/findings/promote?queue=", "POST", { names: ["a"], before: null }],
+  ]);
+  assert.equal(both.state.closed, true);
+  const stopped = await open(true, "x", { answer: { ok: false, data: { error: "no" } } });
+  await stopped.both.on.click();
+  assert.deepEqual([stopped.calls.length, stopped.state.closed], [1, undefined],
+    "not promoted unless accepted");
 });
 
 test("the finding page's Decision control can be set and unset", () => {
