@@ -770,7 +770,7 @@ def register_operator_api(
         target_rel = playlists_mod.tasks_rel(target)
         fields = body.model_dump(exclude_unset=True)
         try:
-            schedules.refuse_janitor(schedule_id)
+            schedules.refuse_reserved(schedule_id)
             changes = _task_changes(fields)
             brief = schedules.schedule_brief(tasks_root, target_rel, schedule_id)
             run = schedules.open_runs(tasks_root, target_rel).get(schedule_id)
@@ -937,13 +937,13 @@ def register_operator_api(
         return JSONResponse({"repo": _queue_repo(target)})
 
     async def _save_repo(queue: str | None, repo: str | None) -> None:
-        """Bind the queue to ``repo``. A different one turns its Janitor off in
-        the same commit, because the inventory describes the old repo."""
+        """Bind the queue to ``repo``. A different one turns its reviewers off
+        in the same commit, because the inventories describe the old repo."""
         rel = playlists_mod.tasks_rel(queue)
 
         def change() -> None:
             if repo != _queue_repo(queue):
-                janitor.turn_off(tasks_root, rel)
+                janitor.turn_all_off(tasks_root, rel)
             save_queue_config_value(tasks_root, "repo", repo, rel)
 
         await _tasks_job(f"nightshift: set repo {queue_label(queue)}", change)

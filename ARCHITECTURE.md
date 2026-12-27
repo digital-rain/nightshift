@@ -172,7 +172,7 @@ The manager serves the operator UI as static files from `src/nightshift/assets/u
 | `repo_tasks.py` | Repo task import: drain a target repo's publishing inboxes (`.tasks/`, `docs/tasks/`) into its queue (scan the `main` tree in both layouts, copy to the content store, remove from repo `main` via the landing pipeline) |
 | `auto_import.py` | Auto-import: the same drain on a clock, one brief at a time, from a repo's `.tasks/<host-queue>` — the repo switch, the per-queue host binding, frontmatter normalisation, and the round-robin placement that alternates host briefs with the queue's own |
 | `schedules.py` | Schedules: the rule grammar and slot arithmetic, the `<queue>/schedules/<id>.md` file, and the ordinary task each due slot creates. The reconciler decides when; this module does the writing |
-| `janitor.py` | The Janitor: a playlist's scheduled code review. Its settings (`schedules/_janitor.md`), inventory and findings (`<queue>/janitor/`), the choice of rows, checking and recording a report, and promotion. A run lands nothing; its report comes back in the submit request |
+| `janitor.py` | The built-in reviewers of a playlist's repo, each a `Reviewer`: the Janitor (code) and the Quant review (numbers, formulas, models). Each has its settings (`schedules/_janitor.md`, `schedules/_quant.md`) and inventory; they share the findings (`<queue>/janitor/`). Also the choice of rows, checking and recording a report, and promotion. A run lands nothing; its report comes back in the submit request |
 | `preflight.py`, `prompts.py` | Run preconditions, env sync, prompt building |
 | `resolve_runner.py` | Conflict-resolve driver run by the manager's out-of-process resolve job |
 | `backends.py` | Pluggable backend shims: `claude-code`, `cursor`, `antigravity`, `anthropic`, `ollama`, `ollama-cloud`, `nightshift` |
@@ -253,7 +253,7 @@ Conflicts refuse the land and preserve the branch for a resolve pass.
 Routing is pull-based.
 On every poll, the worker advertises: `queues`, `priorities`, `models`, `mcps`, and its `lane`.
 
-A worker process polls from two threads, one per lane: `tasks` takes ordinary tasks and `scheduled` takes the runs that schedules create (the Janitor's included).
+A worker process polls from two threads, one per lane: `tasks` takes ordinary tasks and `scheduled` takes the runs that schedules create (the Janitor's and the Quant review's included).
 So one worker can run one of each at the same time, and scheduled runs never use up the time for the queue.
 Both lanes share the worker's id, so queue dedication covers both.
 A lane's check-in expires only that lane's lost runs, and failed tasks are retried per lane.

@@ -1,5 +1,7 @@
-"""The Janitor's endpoints: its settings and inventory, and the findings that
-wait for the operator. The files and rules are in :mod:`nightshift.janitor`."""
+"""The endpoints of the built-in reviewers: the settings and inventory of each,
+the same under ``/api/janitor`` and ``/api/quant``, and the findings of all of
+them that wait for the operator. The files and rules are in
+:mod:`nightshift.janitor`."""
 
 from __future__ import annotations
 
@@ -15,11 +17,12 @@ from pydantic import BaseModel
 
 from nightshift import janitor, repos, schedules
 from nightshift import playlists as playlists_mod
+from nightshift.janitor import Reviewer
 from nightshift.manager.api_schedules import ScheduleOps, rule_view
 
 
 class JanitorUpdate(BaseModel):
-    """Only the fields sent are changed."""
+    """Only the fields sent are changed. A reviewer refuses what it does not have."""
 
     on: bool | None = None
     schedule: str | None = None
@@ -89,7 +92,7 @@ def register_janitor_api(
         return JSONResponse({"error": message, **more}, status_code=status)
 
     def _unavailable(queue: str | None) -> str | None:
-        """Why the Janitor cannot be on in this playlist, or None."""
+        """Why no reviewer can be on in this playlist, or None."""
         repo = _queue_repo(queue)
         if not repo:
             return "This playlist has no repository. Choose one first."
@@ -97,10 +100,12 @@ def register_janitor_api(
             return f"The repository {repo} is not available on the manager."
         return None
 
-    async def _timing(queue: str | None) -> dict[str, Any] | None:
+    async def _timing(
+        queue: str | None, reviewer: Reviewer
+    ) -> dict[str, Any] | None:
         rel = playlists_mod.tasks_rel(queue)
         try:
-            item = schedules.read_schedule(tasks_root, rel, janitor.JANITOR_ID)
+            item = schedules.read_schedule(tasks_root, rel, reviewer.id)
         except FileNotFoundError:
             return None
         return await _schedules.view(queue, item, schedules.open_runs(tasks_root, rel))
@@ -111,12 +116,13 @@ def register_janitor_api(
             timing["active"] or timing["paused_reason"] != schedules.BY_OPERATOR
         )
 
-    async def _state(queue: str | None) -> dict[str, Any]:
+    async def _state(queue: str | None, reviewer: Reviewer) -> dict[str, Any]:
         rel = playlists_mod.tasks_rel(queue)
-        timing = await _timing(queue)
-        settings = janitor.read_settings(tasks_root, rel)
-        inventory = janitor.inventory(tasks_root, rel)
-        rule_text = timing["schedule"] if timing else janitor.DEFAULT_RULE
+        timing = await _timing(queue, reviewer)
+        settings = janitor.read_settings(tasks_root, rel, reviewer)
+        inventory = janitor.inventory(tasks_root, rel, reviewer)
+        rule_text = timing["schedule"] if timing else reviewer.default_rule
+        unused = set(janitor.REVIEWS) - set(reviewer.reviews)
         pace = None
         if not (timing and timing["error"]):
             daily = janitor.runs_per_day(schedules.parse_rule(rule_text))
@@ -131,193 +137,211 @@ def register_janitor_api(
                 "timezone": janitor.host_timezone(),
                 "rule": rule_view(schedules.parse_rule(rule_text)),
             },
-            "settings": asdict(settings),
-            "limits": {k: list(v[1:]) for k, v in janitor.LIMITS.items()},
+            "settings": {
+                key: value for key, value in asdict(settings).items()
+                if key.removeprefix("max_") not in unused
+            },
+            "limits": {k: list(v[1:]) for k, v in reviewer.limits.items()},
             "inventory": inventory,
             "pace": pace,
             "open": janitor.open_work(tasks_root, rel),
-            "removed": janitor.removed_count(tasks_root, rel),
-            "last_run": janitor.last_run(tasks_root, rel),
+            # Of the open findings, the ones this reviewer reported.
+            "waiting": janitor.waiting_count(tasks_root, rel, reviewer),
+            "removed": janitor.removed_count(tasks_root, rel, reviewer),
+            "last_run": janitor.last_run(tasks_root, rel, reviewer),
         }
 
     def _missing_queue() -> JSONResponse:
         return _error("queue not found", 404)
 
-    @app.get("/api/janitor")
-    async def get_janitor(queue: str | None = None) -> JSONResponse:
-        target = _resolve_queue(queue)
-        if not _queue_exists(target):
-            return _missing_queue()
-        return JSONResponse(await _state(target))
+    def _register_reviewer(reviewer: Reviewer, base: str) -> None:
+        label = reviewer.title.lower()
+        settle = f"Turn the {reviewer.title} on to choose what to do with it."
 
-    @app.put("/api/janitor")
-    async def put_janitor(body: JanitorUpdate, queue: str | None = None) -> JSONResponse:
-        target = _resolve_queue(queue)
-        if not _queue_exists(target):
-            return _missing_queue()
-        sent = body.model_dump(exclude_unset=True)
-        changes = {k: v for k, v in sent.items() if k not in _NOT_SETTINGS}
+        @app.get(base)
+        async def get_janitor(queue: str | None = None) -> JSONResponse:
+            target = _resolve_queue(queue)
+            if not _queue_exists(target):
+                return _missing_queue()
+            return JSONResponse(await _state(target, reviewer))
 
-        # The repo is read in the job too: it may have just been changed.
-        def options() -> dict[str, Any]:
-            return {
-                "on": body.on, "repo": _queue_repo(target),
-                "schedule": body.schedule, "timezone": body.timezone,
-                "new_inventory": body.new_inventory,
-            }
+        @app.put(base)
+        async def put_janitor(body: JanitorUpdate, queue: str | None = None) -> JSONResponse:
+            target = _resolve_queue(queue)
+            if not _queue_exists(target):
+                return _missing_queue()
+            sent = body.model_dump(exclude_unset=True)
+            changes = {k: v for k, v in sent.items() if k not in _NOT_SETTINGS}
 
-        def check(tasks_rel: str) -> None:
-            if reason := _unavailable(target):
-                raise ValueError(reason)
-            janitor.check_save(tasks_root, tasks_rel, changes, **options())
+            # The repo is read in the job too: it may have just been changed.
+            def options() -> dict[str, Any]:
+                return {
+                    "on": body.on, "repo": _queue_repo(target),
+                    "schedule": body.schedule, "timezone": body.timezone,
+                    "new_inventory": body.new_inventory, "reviewer": reviewer,
+                }
 
-        def job(tasks_rel: str) -> None:
-            if body.on:
-                check(tasks_rel)
-            janitor.save_settings(
-                tasks_root, tasks_rel, changes, now=datetime.now(UTC), **options()
-            )
+            def check(tasks_rel: str) -> None:
+                if reason := _unavailable(target):
+                    raise ValueError(reason)
+                janitor.check_save(tasks_root, tasks_rel, changes, **options())
 
-        message = "nightshift: janitor settings"
-        try:
-            if body.on:
-                refused = await _schedules.reopen(
-                    target, janitor.JANITOR_ID, body.delete_failed_run, message,
-                    job, check=check,
+            def job(tasks_rel: str) -> None:
+                if body.on:
+                    check(tasks_rel)
+                janitor.save_settings(
+                    tasks_root, tasks_rel, changes, now=datetime.now(UTC), **options()
                 )
-                if refused is not None:
-                    return refused
-                # A run that waited for this answer can go now, whichever repo
-                # the playlist had when it was held.
-                for held in (janitor.OtherRepo, janitor.AllDisabled):
-                    await _schedules.release(target, janitor.JANITOR_ID, held.PREFIX)
-            else:
-                await _schedules.write(target, message, job)
-        except janitor.DamagedFile:
-            raise
-        except janitor.OtherRepo as exc:
-            return _error(str(exc), 409, inventory_repo=exc.held)
-        except ValueError as exc:
-            return _error(str(exc))
-        return JSONResponse(await _state(target))
 
-    @app.post("/api/janitor/run")
-    async def run_janitor(queue: str | None = None) -> JSONResponse:
-        target = _resolve_queue(queue)
-        if reason := _unavailable(target):
-            return _error(reason)
-        try:
-            task = await _schedules.write(
-                target, "nightshift: run the janitor now",
-                lambda rel: janitor.run_now(
-                    tasks_root, rel, datetime.now(UTC), repo=_queue_repo(target)
-                ),
-            )
-        except FileNotFoundError:
-            return _error("the Janitor is not set up here", 404)
-        except janitor.OtherRepo as exc:
-            return _error(f"{exc}. Turn the Janitor on to choose what to do with it.", 409)
-        except ValueError as exc:
-            return _error(str(exc), 409)
-        return JSONResponse({"task": task})
+            message = f"nightshift: {label} settings"
+            try:
+                if body.on:
+                    refused = await _schedules.reopen(
+                        target, reviewer.id, body.delete_failed_run, message,
+                        job, check=check,
+                    )
+                    if refused is not None:
+                        return refused
+                    # A run that waited for this answer can go now, whichever repo
+                    # the playlist had when it was held.
+                    for held in (janitor.OtherRepo, janitor.AllDisabled):
+                        await _schedules.release(target, reviewer.id, held.PREFIX)
+                else:
+                    await _schedules.write(target, message, job)
+            except janitor.DamagedFile:
+                raise
+            except janitor.OtherRepo as exc:
+                return _error(str(exc), 409, inventory_repo=exc.held)
+            except ValueError as exc:
+                return _error(str(exc))
+            return JSONResponse(await _state(target, reviewer))
 
-    @app.post("/api/janitor/discover")
-    async def discover(
-        body: JanitorResume | None = None, queue: str | None = None
-    ) -> JSONResponse:
-        """Queue a survey that adds to the inventory, also while it is off."""
-        target = _resolve_queue(queue)
-        if not _queue_exists(target):
-            return _missing_queue()
-
-        def check(tasks_rel: str) -> None:
+        @app.post(f"{base}/run")
+        async def run_janitor(queue: str | None = None) -> JSONResponse:
+            target = _resolve_queue(queue)
             if reason := _unavailable(target):
-                raise ValueError(reason)
-            janitor.check_repo(tasks_root, tasks_rel, _queue_repo(target))
+                return _error(reason)
+            try:
+                task = await _schedules.write(
+                    target, f"nightshift: run the {label} now",
+                    lambda rel: janitor.run_now(
+                        tasks_root, rel, datetime.now(UTC), repo=_queue_repo(target),
+                        reviewer=reviewer,
+                    ),
+                )
+            except FileNotFoundError:
+                return _error(f"the {reviewer.title} is not set up here", 404)
+            except janitor.OtherRepo as exc:
+                return _error(f"{exc}. {settle}", 409)
+            except ValueError as exc:
+                return _error(str(exc), 409)
+            return JSONResponse({"task": task})
 
-        def job(tasks_rel: str) -> None:
-            check(tasks_rel)
-            repo = _queue_repo(target)
-            assert repo is not None  # _unavailable
-            janitor.discover(tasks_root, tasks_rel, datetime.now(UTC), repo=repo)
-            item = schedules.read_schedule(tasks_root, tasks_rel, janitor.JANITOR_ID)
-            if item.paused_reason == schedules.BY_FAILURE:
-                # The failed run was just deleted, so nothing else would lift it.
-                schedules.resume(tasks_root, tasks_rel, janitor.JANITOR_ID)
+        @app.post(f"{base}/discover")
+        async def discover(
+            body: JanitorResume | None = None, queue: str | None = None
+        ) -> JSONResponse:
+            """Queue a survey that adds to the inventory, also while it is off."""
+            target = _resolve_queue(queue)
+            if not _queue_exists(target):
+                return _missing_queue()
 
-        try:
-            refused = await _schedules.reopen(
-                target, janitor.JANITOR_ID, bool(body and body.delete_failed_run),
-                "nightshift: discover what the janitor should review", job, check=check,
-            )
-        except janitor.DamagedFile:
-            raise
-        except janitor.OtherRepo as exc:
-            return _error(f"{exc}. Turn the Janitor on to choose what to do with it.", 409)
-        except ValueError as exc:
-            return _error(str(exc), 409)
-        return refused or JSONResponse(await _state(target))
+            def check(tasks_rel: str) -> None:
+                if reason := _unavailable(target):
+                    raise ValueError(reason)
+                janitor.check_repo(
+                    tasks_root, tasks_rel, _queue_repo(target), reviewer=reviewer
+                )
 
-    @app.post("/api/janitor/resume")
-    async def resume_janitor(
-        body: JanitorResume | None = None, queue: str | None = None
-    ) -> JSONResponse:
-        """Lift a pause after a failure. Turning on is the switch's job, because
-        that asks about the inventory."""
-        target = _resolve_queue(queue)
+            def job(tasks_rel: str) -> None:
+                check(tasks_rel)
+                repo = _queue_repo(target)
+                assert repo is not None  # _unavailable
+                janitor.discover(
+                    tasks_root, tasks_rel, datetime.now(UTC), repo=repo, reviewer=reviewer
+                )
+                item = schedules.read_schedule(tasks_root, tasks_rel, reviewer.id)
+                if item.paused_reason == schedules.BY_FAILURE:
+                    # The failed run was just deleted, so nothing else would lift it.
+                    schedules.resume(tasks_root, tasks_rel, reviewer.id)
 
-        def check(tasks_rel: str) -> None:
-            item = schedules.read_schedule(tasks_root, tasks_rel, janitor.JANITOR_ID)
-            if item.paused_reason == schedules.BY_OPERATOR:
-                raise ValueError("the Janitor is off")
+            try:
+                refused = await _schedules.reopen(
+                    target, reviewer.id, bool(body and body.delete_failed_run),
+                    f"nightshift: discover what the {label} should review", job, check=check,
+                )
+            except janitor.DamagedFile:
+                raise
+            except janitor.OtherRepo as exc:
+                return _error(f"{exc}. {settle}", 409)
+            except ValueError as exc:
+                return _error(str(exc), 409)
+            return refused or JSONResponse(await _state(target, reviewer))
 
-        def job(tasks_rel: str) -> None:
-            check(tasks_rel)
-            schedules.resume(tasks_root, tasks_rel, janitor.JANITOR_ID)
+        @app.post(f"{base}/resume")
+        async def resume_janitor(
+            body: JanitorResume | None = None, queue: str | None = None
+        ) -> JSONResponse:
+            """Lift a pause after a failure. Turning on is the switch's job, because
+            that asks about the inventory."""
+            target = _resolve_queue(queue)
 
-        try:
-            refused = await _schedules.reopen(
-                target, janitor.JANITOR_ID, bool(body and body.delete_failed_run),
-                "nightshift: resume the janitor", job, check=check,
-            )
-        except FileNotFoundError:
-            return _error("the Janitor is not set up here", 404)
-        except ValueError as exc:
-            return _error(str(exc), 409)
-        return refused or JSONResponse(await _state(target))
+            def check(tasks_rel: str) -> None:
+                item = schedules.read_schedule(tasks_root, tasks_rel, reviewer.id)
+                if item.paused_reason == schedules.BY_OPERATOR:
+                    raise ValueError(f"the {reviewer.title} is off")
 
-    @app.put("/api/janitor/inventory")
-    async def put_inventory(
-        body: InventoryUpdate, queue: str | None = None
-    ) -> JSONResponse:
-        target = _resolve_queue(queue)
-        if not _queue_exists(target):
-            return _missing_queue()
-        try:
+            def job(tasks_rel: str) -> None:
+                check(tasks_rel)
+                schedules.resume(tasks_root, tasks_rel, reviewer.id)
+
+            try:
+                refused = await _schedules.reopen(
+                    target, reviewer.id, bool(body and body.delete_failed_run),
+                    f"nightshift: resume the {label}", job, check=check,
+                )
+            except FileNotFoundError:
+                return _error(f"the {reviewer.title} is not set up here", 404)
+            except ValueError as exc:
+                return _error(str(exc), 409)
+            return refused or JSONResponse(await _state(target, reviewer))
+
+        @app.put(f"{base}/inventory")
+        async def put_inventory(
+            body: InventoryUpdate, queue: str | None = None
+        ) -> JSONResponse:
+            target = _resolve_queue(queue)
+            if not _queue_exists(target):
+                return _missing_queue()
+            try:
+                await _schedules.write(
+                    target, f"nightshift: edit the {label} inventory",
+                    lambda rel: janitor.edit_inventory(
+                        tasks_root, rel, rows=body.rows, removed=body.removed,
+                        reviewer=reviewer,
+                    ),
+                )
+                # A run that waited for a row to review; held again if there is none.
+                await _schedules.release(
+                    target, reviewer.id, janitor.AllDisabled.PREFIX
+                )
+            except ValueError as exc:
+                return _error(str(exc))
+            return JSONResponse(await _state(target, reviewer))
+
+        @app.delete(f"{base}/removed")
+        async def forget_removed(queue: str | None = None) -> JSONResponse:
+            target = _resolve_queue(queue)
+            if not _queue_exists(target):
+                return _missing_queue()
             await _schedules.write(
-                target, "nightshift: edit the janitor inventory",
-                lambda rel: janitor.edit_inventory(
-                    tasks_root, rel, rows=body.rows, removed=body.removed
-                ),
+                target, "nightshift: forget removed findings",
+                lambda rel: janitor.forget_removed(tasks_root, rel, reviewer),
             )
-            # A run that waited for a row to review; held again if there is none.
-            await _schedules.release(
-                target, janitor.JANITOR_ID, janitor.AllDisabled.PREFIX
-            )
-        except ValueError as exc:
-            return _error(str(exc))
-        return JSONResponse(await _state(target))
+            return JSONResponse(await _state(target, reviewer))
 
-    @app.delete("/api/janitor/removed")
-    async def forget_removed(queue: str | None = None) -> JSONResponse:
-        target = _resolve_queue(queue)
-        if not _queue_exists(target):
-            return _missing_queue()
-        await _schedules.write(
-            target, "nightshift: forget removed findings",
-            lambda rel: janitor.forget_removed(tasks_root, rel),
-        )
-        return JSONResponse(await _state(target))
+    _register_reviewer(janitor.JANITOR, "/api/janitor")
+    _register_reviewer(janitor.QUANT_REVIEW, "/api/quant")
 
     @app.get("/api/findings")
     async def get_findings(queue: str | None = None) -> JSONResponse:
@@ -326,13 +350,19 @@ def register_janitor_api(
         if not _queue_exists(target):
             return _missing_queue()
         rel = playlists_mod.tasks_rel(target)
-        timing = await _timing(target)
+        reviewers = []
+        for reviewer in janitor.REVIEWERS.values():
+            timing = await _timing(target, reviewer)
+            settings = janitor.read_settings(tasks_root, rel, reviewer)
+            reviewers.append({
+                "id": reviewer.id,
+                "on": _is_on(timing),
+                "timing": timing,
+                "auto_promote": settings.auto_promote,
+                "last_run": janitor.last_run(tasks_root, rel, reviewer),
+            })
         return JSONResponse({
-            "findings": janitor.findings(tasks_root, rel),
-            "on": _is_on(timing),
-            "timing": timing,
-            "auto_promote": janitor.read_settings(tasks_root, rel).auto_promote,
-            "last_run": janitor.last_run(tasks_root, rel),
+            "findings": janitor.findings(tasks_root, rel), "reviewers": reviewers,
         })
 
     @app.put("/api/findings/order")

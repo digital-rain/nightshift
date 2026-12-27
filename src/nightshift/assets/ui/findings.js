@@ -1,8 +1,24 @@
-// The FINDINGS section of Up Next: what the Janitor found, held until the
-// operator promotes or removes it. Also the two sections' folding, and the page
+// The FINDINGS section of Up Next: what the Janitor and the Quant review found,
+// held until the operator promotes or removes it. Also the two sections' folding, and the page
 // opened on a finding. Loaded before app.js and shares its globals.
 
-const JANITOR_ID = "_janitor";
+// The built-in reviewers, by the id of their schedule. Each has its own settings,
+// inventory and runs, and all of them report to FINDINGS.
+const REVIEWERS = {
+  __proto__: null,  // looked up with any schedule's id
+  _janitor: {
+    id: "_janitor", key: "janitor", title: "Janitor", name: "the Janitor",
+    about: "Reviews this playlist's repository on a schedule. What it finds waits in FINDINGS, on Up Next, until you promote it.",
+    quota: "Bugs per run",
+  },
+  _quant: {
+    id: "_quant", key: "quant", title: "Quant review", name: "the Quant review",
+    about: "Checks the numbers in this playlist's repository on a schedule, as a senior quant would: formulas, pricing, EV and R, "
+      + "options, scenarios, projections, models and research. What it finds waits in FINDINGS, on Up Next, tagged Quant review. "
+      + "It sees what is in the repository, not what is only in a database.",
+    quota: "Findings per run",
+  },
+};
 const FINDING_DRAG = "application/x-nightshift-finding";
 
 // `queueParam` leaves the main queue out, which the server reads as "the focused
@@ -12,12 +28,13 @@ function namedQueue(queue = state.activePlaylist) {
 }
 
 function noFindings() {
-  return { findings: [], on: false, timing: null, auto_promote: false, last_run: null };
+  return { findings: [], reviewers: [] };
 }
 
 async function loadFindings() {
   try {
-    state.findings = await getJSON(`/api/findings${namedQueue()}`);
+    // A manager not yet restarted since an update may leave out newer keys.
+    state.findings = { ...noFindings(), ...await getJSON(`/api/findings${namedQueue()}`) };
   } catch { state.findings = noFindings(); }
   const present = new Set(state.findings.findings.map((f) => f.name));
   for (const name of [...state.selectedFindings]) {
@@ -111,8 +128,8 @@ function renderFindings() {
 }
 
 function renderFindingsNow() {
-  const { findings, on } = state.findings;
-  $("findings-section").hidden = !on && !findings.length;
+  const { findings, reviewers } = state.findings;
+  $("findings-section").hidden = !reviewers.some((r) => r.on) && !findings.length;
   $("findings-count").textContent = findings.length ? `(${findings.length})` : "";
   const ul = $("findings");
   ul.innerHTML = "";
@@ -135,40 +152,74 @@ function renderFindingsNow() {
       + (unanswered ? `. ${unanswered} with no recommendation will stay here` : "");
   $("findings-remove").textContent = n ? `Remove (${n})` : "Clear all";
   $("findings-remove").disabled = !findings.length;
-  syncRunButton(state.findings.timing);
+  syncRunButton(runnable(reviewers));
   syncFold("findings");
 }
 
-// Run now, or what the run that is already in the queue is doing.
-function syncRunButton(timing) {
-  const button = $("findings-run");
-  const run = timing && timing.open_run;
-  button.hidden = !timing;
-  button.disabled = !!run && !run.failed;
-  button.textContent = !run || run.failed ? "Run now"
-    : run.waiting === "running" ? "Running…" : "Run queued";
-  button.title = run ? scheduleState(timing)[0] : "Start a Janitor run now";
+// The reviewers that Run now is for: those that are on, or else any set up.
+function runnable(reviewers) {
+  const ready = reviewers.filter((r) => r.timing);
+  return ready.some((r) => r.on) ? ready.filter((r) => r.on) : ready;
 }
 
-async function runJanitorNow() {
+// "Run now", or what the run that is already in the queue is doing.
+function runLabel({ timing: { open_run: run } }) {
+  if (!run || run.failed) return "Run now";
+  return run.waiting === "running" ? "Running…" : "Run queued";
+}
+
+// With one reviewer the button is about its run; with more it opens a menu.
+function syncRunButton(ready) {
+  const button = $("findings-run");
+  button.hidden = !ready.length;
+  if (!ready.length) return;
+  const labels = ready.map(runLabel);
+  button.disabled = !labels.includes("Run now");
+  if (ready.length > 1) {
+    button.textContent = button.disabled ? "Runs queued" : "Run now…";
+    button.title = ready.map((r, i) => `${REVIEWERS[r.id].title}: ${
+      labels[i] === "Run now" ? "ready" : scheduleState(r.timing)[0]}`).join("\n");
+    return;
+  }
+  const [{ id, timing }] = ready;
+  button.textContent = labels[0];
+  button.title = timing.open_run ? scheduleState(timing)[0] : `Start a ${REVIEWERS[id].title} run now`;
+}
+
+function runFromFindings(e) {
+  e.stopPropagation();  // or the click would close the menu it opens
+  const ready = runnable(state.findings.reviewers);
+  if (ready.length === 1) return runReviewNow(ready[0]);
+  openActionMenu($("findings-run").getBoundingClientRect(), ready
+    .filter((r) => runLabel(r) === "Run now")
+    .map((r) => [REVIEWERS[r.id].title, () => runReviewNow(r)]));
+}
+
+async function runReviewNow({ id, timing: { open_run: run } }) {
   const queue = state.activePlaylist;
-  const { open_run: run } = state.findings.timing;
   // A failed run is in the way: its page section has Resume.
-  if (run && run.failed) { openJanitor(queue); return; }
+  if (run && run.failed) { openJanitor(REVIEWERS[id], queue); return; }
   $("findings-run").disabled = true;
-  await sendJanitor(queue, "POST", "/run", {});
+  await sendJanitor(REVIEWERS[id], queue, "POST", "/run", {});
   await loadQueue();
 }
 
-// What an empty section says: the last run, the next one, and where findings go.
-function findingsEmptyText({ last_run: last, timing, auto_promote: auto }) {
+// What an empty section says: the last run, the next one, and where findings go,
+// for each reviewer that is on. Named when there is more than one.
+function findingsEmptyText({ reviewers }) {
+  const on = reviewers.filter((r) => r.on);
+  if (on.length < 2) return on.map((r) => reviewerText(r)).join("");
+  return `No findings waiting. ${on.map((r) => `${REVIEWERS[r.id].title}: ${reviewerText(r, true)}`).join(" ")}`;
+}
+
+function reviewerText({ last_run: last, timing, auto_promote: auto }, short = false) {
   const parts = [];
   if (!last) {
     parts.push("No run has reported yet.");
   } else {
     const what = last.survey ? "surveyed the repository"
       : `reviewed ${last.rows.map((r) => r.name).join(", ")}`;
-    parts.push(`No findings waiting. The last run ${what} (${formatWhen(last.at)}).`);
+    parts.push(`${short ? "" : "No findings waiting. "}The last run ${what} (${formatWhen(last.at)}).`);
   }
   if (timing) {
     const [text, attention] = scheduleState(timing);
@@ -198,6 +249,7 @@ function decisionBadge() {
 const REVIEW_BADGES = {
   thermo: ["Thermo", "Found by the second, stricter review"],
   cleanup: ["Cleanup", "Found by the cleanup review: code to delete, merge, simplify or split"],
+  quant: ["Quant review", "Found by the Quant review: a number, formula, model or conclusion that is wrong", "quant"],
 };
 
 function reviewBadge(review) {
@@ -349,7 +401,7 @@ async function acceptAndPromote(names, queue = state.activePlaylist, edits = {})
 
 async function removeFindings(names, queue = state.activePlaylist) {
   const what = names.length === 1 ? "this finding" : `these ${names.length} findings`;
-  if (!confirm(`Remove ${what}? The Janitor will not report ${names.length === 1 ? "it" : "them"} again.`)) {
+  if (!confirm(`Remove ${what}? Later reviews will not report ${names.length === 1 ? "it" : "them"} again.`)) {
     return false;
   }
   const { ok, data } = await sendJSON(
@@ -422,7 +474,7 @@ function acceptFindings(el, spotOf, onDrop) {
 function wireFindings() {
   $("queue-fold").addEventListener("click", () => toggleFold("next"));
   $("findings-fold").addEventListener("click", () => toggleFold("findings"));
-  $("findings-run").addEventListener("click", runJanitorNow);
+  $("findings-run").addEventListener("click", runFromFindings);
   $("findings-promote").addEventListener("click", () => promoteFindings(promotable()));
   $("findings-accept-promote").addEventListener("click", () => acceptAndPromoteAll(findingTargets()));
   $("findings-remove").addEventListener("click", () => removeFindings(findingTargets()));
@@ -559,11 +611,11 @@ async function renderFindingDetail() {
   body.append(actions);
 }
 
-// ----- a Janitor run in History --------------------------------------------
+// ----- a reviewer's run in History -----------------------------------------
 
 // What the run reviewed, and links to what it found that still exists.
 function janitorRunPanel(run, rec) {
-  const { panel, body } = expando("Janitor", { open: true });
+  const { panel, body } = expando(REVIEWERS[rec.schedule].title, { open: true });
   const block = rec.workflow || {};
   const rows = (block.rows || []).map((r) => `${r.name} (${r.kind})`).join(", ");
   body.append(metaGrid([["Reviewed", block.survey ? "Survey of the repository" : rows || "—"]]));

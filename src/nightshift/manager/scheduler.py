@@ -241,7 +241,7 @@ def build_candidates(
     queue: str | None,
     *,
     default_model: str = "auto",
-    janitor_model: str = "",
+    review_models: dict[str, str] | None = None,
     workflow_resolver: WorkflowResolver | None = None,
 ) -> list[TaskCandidate]:
     """Read a queue's runnable tasks (in execution order) into candidates.
@@ -272,9 +272,9 @@ def build_candidates(
         except repos.RepoConfigError as err:
             repo_error = str(err)
 
-        janitor_run = janitor.is_run(meta)
+        reviewer = janitor.reviewer_of_run(meta)
         model = (
-            janitor_model or default_model if janitor_run
+            (review_models or {}).get(reviewer.id) or default_model if reviewer
             else _normalize_model(meta, default_model)
         )
         workflow: str | None = None
@@ -305,7 +305,7 @@ def build_candidates(
                 workflow=workflow,
                 workflow_step=workflow_step,
                 workflow_error=workflow_error,
-                janitor=janitor_run,
+                janitor=reviewer is not None,
                 kind=meta.get("kind") or None,
             )
         )

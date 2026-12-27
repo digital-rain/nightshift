@@ -47,7 +47,7 @@
  * entered); null/absent on runs that predate the instrumentation, so every
  * time stat below skips absent phases rather than counting them as zero.
  * `schedule` is the id of the schedule that created the run (manager records
- * only); "_janitor" drives the "Janitor" split.
+ * only); "_janitor" and "_quant" drive the "Janitor" and "Quant review" splits.
  * Optional (manager records only): enhanced (bool — the brief went through
  * the enhance-on-create rewrite) and rating ('up' | 'down' | null — the
  * operator's thumbs verdict), which drive the "Brief enhancement" panel; and
@@ -700,17 +700,19 @@
     return r.kind === "ci_resolution";
   }
 
-  // A Janitor run reviews code and never lands a change, so counting it as task
-  // throughput would lower the land rate and raise the cost per landed change.
-  function isJanitor(r) {
-    return r.schedule === "_janitor";
+  // A reviewer's run never lands a change, so counting it as task throughput
+  // would lower the land rate and raise the cost per landed change.
+  const REVIEWS = { _janitor: "Janitor", _quant: "Quant review" };
+  function isReview(r) {
+    return Object.hasOwn(REVIEWS, r.schedule);
   }
 
-  function renderJanitor(container, runs) {
-    const agg = aggregate(runs.filter(isJanitor));
+  function renderReviews(container, runs, schedule) {
+    const title = REVIEWS[schedule];
+    const agg = aggregate(runs.filter((r) => r.schedule === schedule));
     if (!agg.runs) return;
     const panel = el("div", "an-panel");
-    panel.append(el("h3", "an-panel-title", "Janitor"));
+    panel.append(el("h3", "an-panel-title", title));
     const row = el("div", "an-kpi-row");
     row.append(kpiCard("Runs", String(agg.runs), "reviews of the repository"));
     row.append(kpiCard(
@@ -721,7 +723,7 @@
     row.append(kpiCard("Cost", agg.hasCost ? fmtMoney(agg.cost) : "—", agg.runs + " runs"));
     panel.append(row);
     panel.append(el("div", "an-note",
-      "Janitor runs report findings and land nothing; excluded from the panels above."));
+      title + " runs report findings and land nothing; excluded from the panels above."));
     container.append(panel);
   }
 
@@ -1579,8 +1581,8 @@
       // exclude them from every panel below (they'd flatter both this
       // window's numbers and the delta against `prior`) and give them their
       // own card instead (renderCiResolution, fed the unfiltered `current`).
-      // Janitor runs likewise.
-      const isTask = (r) => !isCiResolution(r) && !isJanitor(r);
+      // Runs of the reviewers likewise.
+      const isTask = (r) => !isCiResolution(r) && !isReview(r);
       const taskCurrent = current.filter(isTask);
       const taskPrior = prior.filter(isTask);
       const ciCurrent = current.filter(isCiResolution);
@@ -1600,7 +1602,7 @@
       renderTimeBreakdown(body, "Time by backend", taskCurrent, (r) => r.backend);
       renderTimeBreakdown(body, "Time by queue", taskCurrent, (r) => r.queue);
       renderEnhancement(body, taskCurrent);
-      renderJanitor(body, current);
+      for (const schedule of Object.keys(REVIEWS)) renderReviews(body, current, schedule);
       renderCiResolution(body, current);
       renderCiReliability(body, ciCurrent, hours);
       renderWaste(body, taskCurrent);

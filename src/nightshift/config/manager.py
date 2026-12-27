@@ -130,6 +130,14 @@ class OperatorConfig:
             "schedule. Empty uses the default model."),
         apply="restart", env="NIGHTSHIFT_JANITOR_MODEL",
         validate="model_id_or_keyword"))
+    quant_model: str = field(default="", metadata=meta(
+        category="Models", label="Quant review model",
+        desc=(
+            "Model for Quant review runs, which check a playlist's repo for "
+            "wrong numbers, formulas and models on a schedule. Empty uses the "
+            "default model."),
+        apply="restart", env="NIGHTSHIFT_QUANT_MODEL",
+        validate="model_id_or_keyword"))
     scheduled_models_allow: tuple[str, ...] = field(
         default=("claude-code/claude-sonnet-4-6", "claude-code/claude-opus-4-8"),
         metadata=meta(
@@ -405,6 +413,10 @@ def load_manager_settings(workspace: Path) -> ManagerSettings:
             os.environ.get("NIGHTSHIFT_JANITOR_MODEL")
             or data.get("janitor_model")
             or ""),
+        quant_model=(
+            os.environ.get("NIGHTSHIFT_QUANT_MODEL")
+            or data.get("quant_model")
+            or ""),
         landing_mode=landing_mode,
         rendezvous_remote=rendezvous_remote,
         wip_ref_prefix=wip_ref_prefix,
@@ -481,6 +493,7 @@ class ManagerConfig:
     claude_billing: str = _DEFAULT_OPERATOR.claude_billing
     planner_model: str = _DEFAULT_OPERATOR.planner_model
     janitor_model: str = _DEFAULT_OPERATOR.janitor_model
+    quant_model: str = _DEFAULT_OPERATOR.quant_model
     shared_secret: str | None = _DEFAULT_SETTINGS.shared_secret
     dsn: str | None = _DEFAULT_SETTINGS.dsn
     tasks_repo: str = _DEFAULT_OPERATOR.tasks_repo
@@ -508,6 +521,7 @@ def load_manager_config(workspace: Path) -> ManagerConfig:
         claude_billing=settings.operator.claude_billing,
         planner_model=settings.operator.planner_model,
         janitor_model=settings.operator.janitor_model,
+        quant_model=settings.operator.quant_model,
         shared_secret=settings.shared_secret,
         dsn=settings.dsn,
         tasks_repo=settings.operator.tasks_repo,
@@ -551,6 +565,7 @@ def save_manager_settings(workspace: Path, settings: ManagerSettings) -> None:
         "claude_billing": settings.operator.claude_billing,
         "planner_model": settings.operator.planner_model,
         "janitor_model": settings.operator.janitor_model,
+        "quant_model": settings.operator.quant_model,
         "scheduled_models_allow": list(settings.operator.scheduled_models_allow),
         "max_per_day": settings.operator.max_per_day,
         "max_concurrent_queues": settings.operator.max_concurrent_queues,

@@ -1,10 +1,12 @@
-"""The Janitor: a playlist's built-in, scheduled code review
-(docs/specs/2026-12-25-janitor-spec.md).
+"""A playlist's built-in, scheduled reviewers: the Janitor
+(docs/specs/2026-12-25-janitor-spec.md) and the Quant review.
 
-It is the schedule with the reserved id ``_janitor`` plus a ``janitor/`` folder
-beside it, holding the inventory of things to review and the findings that wait
-for the operator. This module owns those files, the choice of rows, the check of
-a run's report and its recording; it knows nothing about HTTP or the store.
+Each :class:`Reviewer` is a schedule with a reserved id, its settings in that
+schedule's file, and an inventory of things to review. They share the
+``janitor/`` folder and the findings in it that wait for the operator, each
+marked with who found it. This module owns those files, the choice of rows, the
+check of a run's report and its recording; it knows nothing about HTTP or the
+store.
 
 As in :mod:`nightshift.schedules`, a function that writes leaves the write
 uncommitted. The caller runs it and the commit in one tasks-repo executor job.
@@ -22,13 +24,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from nightshift import playlists, schedules
-from nightshift.prompts import REVIEWS
+from nightshift.prompts import QUANT, REVIEWS
 from nightshift.queue_config import (
     SORT_MANUAL,
     order_stems,
     reorder_queue,
 )
-from nightshift.schedules import JANITOR_ID, stamp
+from nightshift.schedules import JANITOR_ID, QUANT_ID, stamp
 from nightshift.spawn_daily import (
     MAX_PRIORITY,
     MIN_PRIORITY,
@@ -53,7 +55,6 @@ KINDS = ("concept", "area")
 FOUND_BY = "found_by"
 # On the brief of a run asked to survey although the inventory has rows.
 SURVEY_KEY = "janitor_survey"
-DEFAULT_RULE = "daily at 02:00"
 # setting -> (default, lowest, highest)
 LIMITS = {
     "areas_per_run": (1, 1, 5),
@@ -62,6 +63,73 @@ LIMITS = {
     "max_cleanup": (3, 1, 10),
     "max_open": (20, 1, 100),
 }
+
+
+@dataclass(frozen=True)
+class Reviewer:
+    """One built-in reviewer. Everything that differs between them is here."""
+
+    id: str  # of its schedule
+    title: str
+    default_rule: str
+    inventory_file: str
+    last_run_key: str  # in findings.json
+    prompt: str  # its standing instructions, in assets/prompts
+    model_setting: str  # in the manager's config
+    reviews: tuple[str, ...] = ()  # the further reviews of the same rows
+    tag: str | None = None  # the flag on its findings
+
+    @property
+    def limits(self) -> dict[str, tuple[int, int, int]]:
+        others = {f"max_{review}" for review in REVIEWS if review not in self.reviews}
+        return {key: value for key, value in LIMITS.items() if key not in others}
+
+
+JANITOR = Reviewer(
+    id=JANITOR_ID, title="Janitor", default_rule="daily at 02:00",
+    inventory_file="inventory.json", last_run_key="last_run",
+    prompt="janitor.md", model_setting="janitor_model", reviews=REVIEWS,
+)
+QUANT_REVIEW = Reviewer(
+    id=QUANT_ID, title="Quant review", default_rule="daily at 04:00",
+    inventory_file="quant-inventory.json", last_run_key="last_quant_run",
+    prompt="quant.md", model_setting="quant_model", tag=QUANT,
+)
+REVIEWERS = {reviewer.id: reviewer for reviewer in (JANITOR, QUANT_REVIEW)}
+
+
+def reviewer_of(meta: dict[str, Any]) -> Reviewer:
+    """Who found a finding, from its frontmatter or its entry in ``removed``."""
+    return next((r for r in REVIEWERS.values() if r.tag and meta.get(r.tag) is True), JANITOR)
+
+
+def _tagged(reviewer: Reviewer) -> dict[str, bool]:
+    """What :func:`reviewer_of` reads back."""
+    return {reviewer.tag: True} if reviewer.tag else {}
+
+
+def reviewer_of_run(meta: dict[str, Any]) -> Reviewer | None:
+    """Whose run a task is, or None for any other task."""
+    if meta.get("kind") != schedules.RUN_KIND:
+        return None
+    return REVIEWERS.get(str(meta.get("schedule")))
+
+
+def reviewer_of_block(block: dict[str, Any]) -> Reviewer:
+    """Whose run a :func:`work_block` is for. A run dispatched before there was
+    more than one reviewer does not say."""
+    return REVIEWERS[block.get("reviewer") or JANITOR_ID]
+
+
+def run_models(cfg: Any) -> dict[str, str]:
+    """The model of each reviewer's runs, by schedule id. Routing and the work
+    order both read this, so that they cannot disagree."""
+    return {
+        r.id: getattr(cfg, r.model_setting) or cfg.default_model
+        for r in REVIEWERS.values()
+    }
+
+
 REPORT_MAX_BYTES = 256 * 1024
 _RECORDED_KEPT = 50
 _LOCATION = re.compile(r"\S.*:\d+(-\d+)?")
@@ -90,8 +158,8 @@ def _findings_rel(tasks_rel: str) -> str:
     return f"{tasks_rel}/{JANITOR_DIR}/findings"
 
 
-def _settings_path(tasks_root: Path, tasks_rel: str) -> Path:
-    return tasks_root / tasks_rel / schedules.SCHEDULES_DIR / f"{JANITOR_ID}.md"
+def _settings_path(tasks_root: Path, tasks_rel: str, reviewer: Reviewer) -> Path:
+    return tasks_root / tasks_rel / schedules.SCHEDULES_DIR / f"{reviewer.id}.md"
 
 
 class DamagedFile(ValueError):
@@ -171,10 +239,12 @@ def _whole(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def read_settings(tasks_root: Path, tasks_rel: str = "main") -> Settings:
+def read_settings(
+    tasks_root: Path, tasks_rel: str = "main", reviewer: Reviewer = JANITOR
+) -> Settings:
     """The playlist's settings, with defaults for whatever is not set. A number
     edited by hand to something out of range is brought back into it."""
-    path = _settings_path(tasks_root, tasks_rel)
+    path = _settings_path(tasks_root, tasks_rel, reviewer)
     meta, body = split_frontmatter(path.read_text()) if path.is_file() else ({}, "")
     numbers = {}
     for key, (default, low, high) in LIMITS.items():
@@ -183,7 +253,10 @@ def read_settings(tasks_root: Path, tasks_rel: str = "main") -> Settings:
     priority = _whole(meta.get("finding_priority"))
     return Settings(
         **numbers,
-        **{review: meta.get(review) is not False for review in REVIEWS},
+        **{
+            review: review in reviewer.reviews and meta.get(review) is not False
+            for review in REVIEWS
+        },
         auto_promote=meta.get("auto_promote") is True,
         finding_priority=priority,
         instructions=body.strip(),
@@ -200,11 +273,11 @@ def host_timezone() -> str:
         return "UTC"
 
 
-def _checked(changes: dict[str, Any]) -> dict[str, Any]:
+def _checked(changes: dict[str, Any], reviewer: Reviewer) -> dict[str, Any]:
     """Settings as frontmatter changes, or ``ValueError`` for the form."""
     out: dict[str, Any] = {}
     for key, value in changes.items():
-        if key in LIMITS:
+        if key in reviewer.limits:
             _, low, high = LIMITS[key]
             if _whole(value) is None or not low <= value <= high:
                 label = key.replace("_", " ")
@@ -212,7 +285,7 @@ def _checked(changes: dict[str, Any]) -> dict[str, Any]:
             out[key] = value
         elif key == "auto_promote":
             out[key] = True if value else None
-        elif key in REVIEWS:
+        elif key in reviewer.reviews:
             out[key] = None if value else False  # on unless turned off
         elif key == "finding_priority":
             if value is not None and (
@@ -225,7 +298,7 @@ def _checked(changes: dict[str, Any]) -> dict[str, Any]:
         elif key == "instructions":
             out["body"] = str(value or "")
         else:
-            raise ValueError(f"not a janitor setting: {key}")
+            raise ValueError(f"not a setting of the {reviewer.title}: {key}")
     return out
 
 
@@ -233,24 +306,28 @@ def check_save(
     tasks_root: Path, tasks_rel: str, changes: dict[str, Any], *,
     on: bool | None = None, schedule: str | None = None,
     timezone: str | None = None, repo: str | None = None,
-    new_inventory: bool | None = None,
+    new_inventory: bool | None = None, reviewer: Reviewer = JANITOR,
 ) -> tuple[dict[str, Any], schedules.Schedule | None, str, str]:
     """Raise whatever would stop :func:`save_settings`, before it has written
     anything; otherwise return the checked edits, the current schedule, the rule
     and the timezone. Turning on with another repo's rows raises
     :class:`OtherRepo` unless ``new_inventory`` says what to do with them."""
-    edits = _checked(changes)
+    edits = _checked(changes, reviewer)
     current = (
-        schedules.read_schedule(tasks_root, tasks_rel, JANITOR_ID)
-        if _settings_path(tasks_root, tasks_rel).is_file() else None
+        schedules.read_schedule(tasks_root, tasks_rel, reviewer.id)
+        if _settings_path(tasks_root, tasks_rel, reviewer).is_file() else None
     )
-    rule = schedule or (current.rule_text if current else DEFAULT_RULE)
+    rule = schedule or (current.rule_text if current else reviewer.default_rule)
     zone = timezone or (current.timezone if current else host_timezone())
     schedules.parse_rule(rule)
     schedules.parse_timezone(zone)
     if on:
-        check_repo(tasks_root, tasks_rel, repo, settled=new_inventory is not None)
-    if changes.get("auto_promote", read_settings(tasks_root, tasks_rel).auto_promote):
+        check_repo(
+            tasks_root, tasks_rel, repo, settled=new_inventory is not None,
+            reviewer=reviewer,
+        )
+    now_auto = read_settings(tasks_root, tasks_rel, reviewer).auto_promote
+    if changes.get("auto_promote", now_auto):
         _index(tasks_root, tasks_rel)
     return edits, current, rule, zone
 
@@ -260,56 +337,65 @@ def save_settings(
     now: datetime, on: bool | None = None,
     schedule: str | None = None, timezone: str | None = None,
     repo: str | None = None, new_inventory: bool | None = None,
+    reviewer: Reviewer = JANITOR,
 ) -> str | None:
     """Save settings and the switch; return the first run's name if this queued
-    one. The first save creates the playlist's janitor files."""
+    one. The first save creates the playlist's files for this reviewer."""
     edits, current, rule, zone = check_save(
         tasks_root, tasks_rel, changes, on=on, schedule=schedule,
-        timezone=timezone, repo=repo, new_inventory=new_inventory,
+        timezone=timezone, repo=repo, new_inventory=new_inventory, reviewer=reviewer,
     )
-    path = _settings_path(tasks_root, tasks_rel)
+    path = _settings_path(tasks_root, tasks_rel, reviewer)
     if current is None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("---\ntitle: Janitor\n---\n")
+        path.write_text(f"---\ntitle: {reviewer.title}\n---\n")
         on = bool(on)
     if on is not None:
         edits["disabled"] = not on
     schedules.update_schedule(
-        tasks_root, tasks_rel, JANITOR_ID, changes=edits,
+        tasks_root, tasks_rel, reviewer.id, changes=edits,
         rule=rule, timezone=zone, no_change="success", now=now,
     )
     if on is False:
         # update_schedule sees a failure pause as paused already.
-        turn_off(tasks_root, tasks_rel)
+        turn_off(tasks_root, tasks_rel, reviewer)
     folder = _dir(tasks_root, tasks_rel)
     index = folder / "findings.json"
     if not index.exists():
         _write_json(index, {"order": [], "removed": []})
     if on:
-        kept = {"rows": [], "removed": []} if new_inventory else inventory(tasks_root, tasks_rel)
-        _write_json(folder / "inventory.json", {**kept, "repo": repo})
-    if read_settings(tasks_root, tasks_rel).auto_promote:
-        promote_all(tasks_root, tasks_rel)
+        kept = (
+            {"rows": [], "removed": []} if new_inventory
+            else inventory(tasks_root, tasks_rel, reviewer)
+        )
+        _write_json(folder / reviewer.inventory_file, {**kept, "repo": repo})
+    if read_settings(tasks_root, tasks_rel, reviewer).auto_promote:
+        promote_all(tasks_root, tasks_rel, reviewer)
     first = current is None or not current.last_task or new_inventory
     if (
         on and first
-        and JANITOR_ID not in schedules.open_runs(tasks_root, tasks_rel)
-        and limit_reason(tasks_root, tasks_rel) is None
+        and reviewer.id not in schedules.open_runs(tasks_root, tasks_rel)
+        and limit_reason(tasks_root, tasks_rel, reviewer) is None
     ):
-        return schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
+        return schedules.run_now(tasks_root, tasks_rel, reviewer.id, now)
     return None
 
 
-def turn_off(tasks_root: Path, tasks_rel: str) -> bool:
-    """The operator's off switch, also used when the playlist's repo changes.
-    False if there was nothing to turn off."""
-    if not _settings_path(tasks_root, tasks_rel).is_file():
+def turn_off(tasks_root: Path, tasks_rel: str, reviewer: Reviewer = JANITOR) -> bool:
+    """The operator's off switch. False if there was nothing to turn off."""
+    if not _settings_path(tasks_root, tasks_rel, reviewer).is_file():
         return False
-    current = schedules.read_schedule(tasks_root, tasks_rel, JANITOR_ID)
+    current = schedules.read_schedule(tasks_root, tasks_rel, reviewer.id)
     if current.paused_reason == schedules.BY_OPERATOR:
         return False
-    schedules.pause(tasks_root, tasks_rel, JANITOR_ID)
+    schedules.pause(tasks_root, tasks_rel, reviewer.id)
     return True
+
+
+def turn_all_off(tasks_root: Path, tasks_rel: str) -> None:
+    """For when the playlist's repo changes: every inventory describes the old one."""
+    for reviewer in REVIEWERS.values():
+        turn_off(tasks_root, tasks_rel, reviewer)
 
 
 # --------------------------------------------------------------------------- #
@@ -339,12 +425,14 @@ def _new_row(row: dict[str, str]) -> dict[str, str]:
     return {**row, "last_swept": "", "last_commit": "", "note": ""}
 
 
-def inventory(tasks_root: Path, tasks_rel: str = "main") -> dict[str, Any]:
+def inventory(
+    tasks_root: Path, tasks_rel: str = "main", reviewer: Reviewer = JANITOR
+) -> dict[str, Any]:
     """``{repo, rows, removed}``: ``repo`` is the one the rows describe, and
     ``removed`` the rows the operator took out, which no run adds again. The file
     may be written by hand (spec §12), so its rows are checked."""
-    label = f"{tasks_rel}/{JANITOR_DIR}/inventory.json"
-    data = _read_json(_dir(tasks_root, tasks_rel) / "inventory.json", label)
+    label = f"{tasks_rel}/{JANITOR_DIR}/{reviewer.inventory_file}"
+    data = _read_json(_dir(tasks_root, tasks_rel) / reviewer.inventory_file, label)
     rows, removed = data.get("rows") or [], data.get("removed") or []
     if not isinstance(rows, list) or not isinstance(removed, list):
         raise DamagedFile(f"{label}: rows and removed must be lists")
@@ -357,11 +445,12 @@ def inventory(tasks_root: Path, tasks_rel: str = "main") -> dict[str, Any]:
 
 
 def check_repo(
-    tasks_root: Path, tasks_rel: str, repo: str | None, *, settled: bool = False
+    tasks_root: Path, tasks_rel: str, repo: str | None, *, settled: bool = False,
+    reviewer: Reviewer = JANITOR,
 ) -> None:
     """Raise :class:`OtherRepo` if there are rows and they describe another repo.
     An inventory that names no repo matches any."""
-    data = inventory(tasks_root, tasks_rel)
+    data = inventory(tasks_root, tasks_rel, reviewer)
     if data["rows"] and data["repo"] not in (None, repo) and not settled:
         raise OtherRepo(data["repo"], repo)
 
@@ -390,12 +479,13 @@ def runs_per_day(rule: schedules.Rule) -> float:
 def edit_inventory(
     tasks_root: Path, tasks_rel: str, *,
     rows: list[dict[str, Any]], removed: list[dict[str, Any]],
+    reviewer: Reviewer = JANITOR,
 ) -> None:
     """Apply the operator's edits. They are changes rather than the whole list,
     so rows a run added while the page was open are not lost. A row with ``was``
     is that row edited, and keeps its history. A name taken out is remembered,
     unless the operator puts it back."""
-    data = inventory(tasks_root, tasks_rel)
+    data = inventory(tasks_root, tasks_rel, reviewer)
     gone = {_key(_row(r)) for r in removed}
     taken_out = {_key(r): r for r in [*data["removed"], *map(_row, removed)]}
     current = [r for r in data["rows"] if _key(r) not in gone]
@@ -418,7 +508,7 @@ def edit_inventory(
             if raw["disabled"]:
                 target["disabled"] = True
     present = {_key(r) for r in current}
-    _write_json(_dir(tasks_root, tasks_rel) / "inventory.json", {
+    _write_json(_dir(tasks_root, tasks_rel) / reviewer.inventory_file, {
         **data, "rows": current,
         "removed": [r for key, r in taken_out.items() if key not in present],
     })
@@ -432,7 +522,8 @@ def edit_inventory(
 def _index(tasks_root: Path, tasks_rel: str) -> dict[str, Any]:
     label = f"{tasks_rel}/{JANITOR_DIR}/findings.json"
     data = _read_json(_dir(tasks_root, tasks_rel) / "findings.json", label)
-    for key, kind in (("order", list), ("removed", list), ("last_run", dict), ("recorded", dict)):
+    for key, kind in (("order", list), ("removed", list), ("recorded", dict),
+                      *((r.last_run_key, dict) for r in REVIEWERS.values())):
         if not isinstance(data.get(key) or kind(), kind):
             raise DamagedFile(f"{label}: {key} has the wrong form")
     for item in data.get("removed") or []:
@@ -481,7 +572,7 @@ def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
     """The findings that wait for the operator, in order."""
     index = _index(tasks_root, tasks_rel)
     rank = {name: i for i, name in enumerate(index.get("order") or [])}
-    latest = (index.get("last_run") or {}).get("task")
+    latest = {(index.get(r.last_run_key) or {}).get("task") for r in REVIEWERS.values()}
     out = []
     for path in (tasks_root / _findings_rel(tasks_rel)).glob("*.md"):
         meta, body = split_frontmatter(path.read_text(errors="replace"))
@@ -493,20 +584,33 @@ def findings(tasks_root: Path, tasks_rel: str = "main") -> list[dict[str, Any]]:
             "needs_decision": meta.get("needs_decision") is True,
             "recommendation": recommendation(body),
             "review": review_of(meta),
+            "reviewer": reviewer_of(meta).id,
             FOUND_BY: found_by,
             "found_at": str(meta.get("found_at") or ""),
-            "new": bool(latest) and found_by == latest,
+            "new": bool(found_by) and found_by in latest,
         })
     return sorted(out, key=lambda f: (rank.get(f["name"], len(rank)), f["name"]))
 
 
-def last_run(tasks_root: Path, tasks_rel: str = "main") -> dict[str, Any] | None:
+def last_run(
+    tasks_root: Path, tasks_rel: str = "main", reviewer: Reviewer = JANITOR
+) -> dict[str, Any] | None:
     """What the latest recorded run reviewed and how many findings it had."""
-    return _index(tasks_root, tasks_rel).get("last_run")
+    return _index(tasks_root, tasks_rel).get(reviewer.last_run_key)
 
 
-def removed_count(tasks_root: Path, tasks_rel: str = "main") -> int:
-    return len(_index(tasks_root, tasks_rel).get("removed") or [])
+def waiting_count(
+    tasks_root: Path, tasks_rel: str = "main", reviewer: Reviewer = JANITOR
+) -> int:
+    """How many of the findings that wait are this reviewer's."""
+    return sum(f["reviewer"] == reviewer.id for f in findings(tasks_root, tasks_rel))
+
+
+def removed_count(
+    tasks_root: Path, tasks_rel: str = "main", reviewer: Reviewer = JANITOR
+) -> int:
+    removed = _index(tasks_root, tasks_rel).get("removed") or []
+    return sum(reviewer_of(item) is reviewer for item in removed)
 
 
 def read_finding(tasks_root: Path, tasks_rel: str, name: str) -> dict[str, Any]:
@@ -583,14 +687,18 @@ def promote(
     taken = _take(tasks_root, tasks_rel, names)
     if not taken:
         return []
-    priority = read_settings(tasks_root, tasks_rel).finding_priority
+    # One promotion may mix the findings of several reviewers.
+    priorities = {
+        r.id: read_settings(tasks_root, tasks_rel, r).finding_priority
+        for r in REVIEWERS.values()
+    }
     created: list[str] = []
     for finding in taken:
         source = _finding_path(tasks_root, tasks_rel, finding["name"])
         changes: dict[str, object | None] = {
             "disabled": True if finding["needs_decision"] else None,
         }
-        if priority is not None:
+        if (priority := priorities[finding["reviewer"]]) is not None:
             changes["priority"] = priority
         name = _free_name(finding["name"], queue_dir)
         (queue_dir / f"{name}.md").write_text(
@@ -619,10 +727,14 @@ def accept_and_promote(tasks_root: Path, tasks_rel: str, names: list[str]) -> li
     return promote(tasks_root, tasks_rel, ready)
 
 
-def promote_all(tasks_root: Path, tasks_rel: str) -> list[str]:
-    """Auto-promote: accept what the briefs recommend and leave nothing in
-    FINDINGS. One whose brief recommends nothing arrives disabled."""
-    names = [f["name"] for f in findings(tasks_root, tasks_rel)]
+def promote_all(
+    tasks_root: Path, tasks_rel: str, reviewer: Reviewer = JANITOR
+) -> list[str]:
+    """Auto-promote: accept what the briefs recommend and leave nothing of this
+    reviewer's in FINDINGS. One whose brief recommends nothing arrives disabled."""
+    names = [
+        f["name"] for f in findings(tasks_root, tasks_rel) if f["reviewer"] == reviewer.id
+    ]
     _accept_recommended(tasks_root, tasks_rel, names)
     return promote(tasks_root, tasks_rel, names)
 
@@ -639,16 +751,20 @@ def remove(
     _forget_order(tasks_root, tasks_rel, taken)
     index = _index(tasks_root, tasks_rel)
     index["removed"] = [*(index.get("removed") or []), *(
-        {"title": f["title"], "locations": f["locations"], "removed_at": stamp(now)}
+        {"title": f["title"], "locations": f["locations"], "removed_at": stamp(now),
+         **_tagged(REVIEWERS[f["reviewer"]])}
         for f in taken
     )]
     _save_index(tasks_root, tasks_rel, index)
     return [f["name"] for f in taken]
 
 
-def forget_removed(tasks_root: Path, tasks_rel: str) -> None:
+def forget_removed(
+    tasks_root: Path, tasks_rel: str, reviewer: Reviewer = JANITOR
+) -> None:
     index = _index(tasks_root, tasks_rel)
-    _save_index(tasks_root, tasks_rel, {**index, "removed": []})
+    kept = [r for r in index.get("removed") or [] if reviewer_of(r) is not reviewer]
+    _save_index(tasks_root, tasks_rel, {**index, "removed": kept})
 
 
 # --------------------------------------------------------------------------- #
@@ -658,7 +774,7 @@ def forget_removed(tasks_root: Path, tasks_rel: str) -> None:
 
 def open_work(tasks_root: Path, tasks_rel: str = "main") -> dict[str, int]:
     """Findings waiting, and the unfinished tasks in Up Next, whoever added them
-    and disabled ones included, but not the Janitor's own runs."""
+    and disabled ones included, but not the reviewers' own runs."""
     queued = 0
     for path in (tasks_root / tasks_rel).glob("*.md"):
         meta = split_frontmatter(path.read_text(errors="replace"))[0]
@@ -667,17 +783,19 @@ def open_work(tasks_root: Path, tasks_rel: str = "main") -> dict[str, int]:
     return {"findings": waiting, "queued": queued}
 
 
-def limit_reason(tasks_root: Path, tasks_rel: str = "main") -> str | None:
+def limit_reason(
+    tasks_root: Path, tasks_rel: str = "main", reviewer: Reviewer = JANITOR
+) -> str | None:
     """Why no run may be created now, or None."""
     count = open_work(tasks_root, tasks_rel)
     total = count["findings"] + count["queued"]
-    if total >= read_settings(tasks_root, tasks_rel).max_open:
+    if total >= read_settings(tasks_root, tasks_rel, reviewer).max_open:
         return (
             f"Waiting: {total} open ({count['findings']} in FINDINGS, "
             f"{count['queued']} in Up Next)"
         )
     try:
-        rows = inventory(tasks_root, tasks_rel)["rows"]
+        rows = inventory(tasks_root, tasks_rel, reviewer)["rows"]
     except DamagedFile:
         return None  # the run is created, and held with the reason
     if rows and not enabled_rows(rows):
@@ -689,7 +807,7 @@ def fire(tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime) -> s
     """:func:`schedules.fire`, held back by :func:`limit_reason`. A run that is
     already in the queue is still recorded, which is all fire() does then."""
     if (
-        limit_reason(tasks_root, tasks_rel) is not None
+        limit_reason(tasks_root, tasks_rel, REVIEWERS[schedule_id]) is not None
         and schedule_id not in schedules.open_runs(tasks_root, tasks_rel)
     ):
         return None
@@ -697,35 +815,40 @@ def fire(tasks_root: Path, tasks_rel: str, schedule_id: str, now: datetime) -> s
 
 
 def run_now(
-    tasks_root: Path, tasks_rel: str, now: datetime, *, repo: str | None = None
+    tasks_root: Path, tasks_rel: str, now: datetime, *, repo: str | None = None,
+    reviewer: Reviewer = JANITOR,
 ) -> str:
     if repo is not None:
-        check_repo(tasks_root, tasks_rel, repo)
-    if reason := limit_reason(tasks_root, tasks_rel):
+        check_repo(tasks_root, tasks_rel, repo, reviewer=reviewer)
+    if reason := limit_reason(tasks_root, tasks_rel, reviewer):
         raise ValueError(reason)
-    return schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
+    return schedules.run_now(tasks_root, tasks_rel, reviewer.id, now)
 
 
-def discover(tasks_root: Path, tasks_rel: str, now: datetime, *, repo: str) -> str:
-    """Queue a survey, whether the Janitor is on or off and whether or not there
+def discover(
+    tasks_root: Path, tasks_rel: str, now: datetime, *, repo: str,
+    reviewer: Reviewer = JANITOR,
+) -> str:
+    """Queue a survey, whether the reviewer is on or off and whether or not there
     are rows, and return the run's name. The limit on open work does not hold it,
     because a survey reports no findings."""
-    check_repo(tasks_root, tasks_rel, repo)
-    path = _settings_path(tasks_root, tasks_rel)
+    check_repo(tasks_root, tasks_rel, repo, reviewer=reviewer)
+    path = _settings_path(tasks_root, tasks_rel, reviewer)
     if not path.is_file():
-        save_settings(tasks_root, tasks_rel, {}, now=now, on=False)
-    never_ran = not schedules.read_schedule(tasks_root, tasks_rel, JANITOR_ID).last_task
-    name = schedules.run_now(tasks_root, tasks_rel, JANITOR_ID, now)
+        save_settings(tasks_root, tasks_rel, {}, now=now, on=False, reviewer=reviewer)
+    never_ran = not schedules.read_schedule(tasks_root, tasks_rel, reviewer.id).last_task
+    name = schedules.run_now(tasks_root, tasks_rel, reviewer.id, now)
     brief = tasks_root / tasks_rel / f"{name}.md"
     brief.write_text(set_frontmatter_text(brief.read_text(), {SURVEY_KEY: True}))
     if never_ran:
-        # Turning the Janitor on for the first time still queues its first run.
+        # Turning it on for the first time still queues its first run.
         path.write_text(set_frontmatter_text(path.read_text(), {"last_task": None}))
     return name
 
 
 def is_run(meta: dict[str, Any]) -> bool:
-    return meta.get("kind") == schedules.RUN_KIND and meta.get("schedule") == JANITOR_ID
+    """Whether a task is a run of any reviewer."""
+    return reviewer_of_run(meta) is not None
 
 
 def filed_work(tasks_root: Path, repo: str) -> list[dict[str, Any]]:
@@ -759,14 +882,15 @@ def filed_work(tasks_root: Path, repo: str) -> list[dict[str, Any]]:
 def work_block(
     tasks_root: Path, tasks_rel: str, repo: str, prompt_text: str,
     *, survey: bool = False, review_texts: dict[str, str] | None = None,
+    reviewer: Reviewer = JANITOR,
 ) -> dict[str, Any]:
     """The janitor part of a run's work order. ``review_texts`` has the
     instructions of each of :data:`REVIEWS`. ``rows`` and the limits are also
     kept on the attempt, because the report is checked against them, and
     ``repo``, because the playlist's may change before the report arrives."""
-    check_repo(tasks_root, tasks_rel, repo)
-    settings = read_settings(tasks_root, tasks_rel)
-    held = inventory(tasks_root, tasks_rel)
+    check_repo(tasks_root, tasks_rel, repo, reviewer=reviewer)
+    settings = read_settings(tasks_root, tasks_rel, reviewer)
+    held = inventory(tasks_root, tasks_rel, reviewer)
     rows = [] if survey else choose_rows(held["rows"], settings.areas_per_run)
     if held["rows"] and not rows and not survey:
         raise AllDisabled  # disabled since the run was queued; not a survey
@@ -786,6 +910,7 @@ def work_block(
         "rescan": not rows and bool(held["rows"]),
         "max_findings": settings.max_findings,
         **reviews,
+        "reviewer": reviewer.id,
         "repo": repo,
         "prompt_text": prompt_text,
         "instructions": settings.instructions,
@@ -796,7 +921,7 @@ def work_block(
 def persisted_block(block: dict[str, Any]) -> dict[str, Any]:
     """What an attempt remembers of :func:`work_block`."""
     kept = {key: block[key] for key in (
-        "rows", "survey", "rescan", "max_findings", "repo",
+        "rows", "survey", "rescan", "max_findings", "repo", "reviewer",
         *(f"max_{review}" for review in REVIEWS),
     )}
     return {"kind": "janitor", **kept}
@@ -882,7 +1007,8 @@ def _finding(text: object) -> Finding:
         raise ValueError(f"the finding {title!r} must come from one review")
     return Finding(
         title, locations, needs_decision=meta.get("needs_decision") is True,
-        review=review_of(meta), body=body.strip(),
+        review=next((r for r in REVIEWS if meta.get(r) is True), None),
+        body=body.strip(),
     )
 
 
@@ -996,22 +1122,23 @@ def record(
     The order of the writes covers a crash between them. Findings not yet in the
     index are leftovers, cleared by the next attempt; rows are marked reviewed
     last, so at worst a row is reviewed again."""
-    if not _settings_path(tasks_root, tasks_rel).is_file():
-        raise ValueError("the playlist no longer has a Janitor")
+    reviewer = reviewer_of_block(block)
+    if not _settings_path(tasks_root, tasks_rel, reviewer).is_file():
+        raise ValueError(f"the playlist no longer has a {reviewer.title}")
     index = _index(tasks_root, tasks_rel)
     recorded = index.get("recorded") or {}
-    auto = read_settings(tasks_root, tasks_rel).auto_promote
+    auto = read_settings(tasks_root, tasks_rel, reviewer).auto_promote
     if run_id in recorded:
         if auto:
-            promote_all(tasks_root, tasks_rel)
+            promote_all(tasks_root, tasks_rel, reviewer)
         return recorded[run_id]
-    data = inventory(tasks_root, tasks_rel)
+    data = inventory(tasks_root, tasks_rel, reviewer)
     if reviewed := block.get("repo"):
         # Refused like any other bad report: the retry reviews the right repo.
         current = load_queue_config(tasks_root, tasks_rel).get("repo")
         if reviewed != current:
             raise ValueError(f"the run reviewed {reviewed}, but the playlist now uses {current}")
-        check_repo(tasks_root, tasks_rel, reviewed)
+        check_repo(tasks_root, tasks_rel, reviewed, reviewer=reviewer)
         data["repo"] = reviewed
     # Before the first write, so an inventory that cannot be updated saves nothing.
     rows = _update_rows(data["rows"], data["removed"], report, now)
@@ -1030,6 +1157,7 @@ def record(
             "locations": ", ".join(finding.locations),
             "needs_decision": True if finding.needs_decision else None,
             **({finding.review: True} if finding.review else {}),
+            **_tagged(reviewer),
             FOUND_BY: task,
             "found_at": stamp(now),
         })
@@ -1037,7 +1165,7 @@ def record(
         names.append(name)
     result = {"findings": len(names), "promoted": len(names) if auto else 0}
     index["order"] = [*(index.get("order") or []), *names]
-    index["last_run"] = {
+    index[reviewer.last_run_key] = {
         "task": task, "at": stamp(now), "survey": block["survey"],
         "rows": [_row(r) for r in block["rows"]],
         "added": len({_key(r) for r in rows} - {_key(r) for r in data["rows"]}),
@@ -1048,7 +1176,7 @@ def record(
                 sum(f.review == review for f in report.findings)
                 if block.get(f"max_{review}") else None
             )
-            for review in REVIEWS
+            for review in reviewer.reviews
         },
     }
     index["recorded"] = dict(
@@ -1056,9 +1184,9 @@ def record(
     )
     _save_index(tasks_root, tasks_rel, index)
     _write_json(
-        _dir(tasks_root, tasks_rel) / "inventory.json",
+        _dir(tasks_root, tasks_rel) / reviewer.inventory_file,
         {**data, "rows": rows},
     )
     if auto:
-        promote_all(tasks_root, tasks_rel)
+        promote_all(tasks_root, tasks_rel, reviewer)
     return result

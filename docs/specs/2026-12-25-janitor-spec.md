@@ -7,6 +7,7 @@ date: 2026-12-25
 
 **Subject:** A built-in, scheduled code review for each playlist, whose findings wait for the operator before they become tasks.
 **Relationship:** builds on `2026-12-24-scheduled-tasks-spec.md` (firing) and `docs/implemented/2026-07-16-workflows.md` (runs that return a document instead of a commit).
+**Extended by:** the Quant review (2026-12-27), a second reviewer with its own schedule, settings, inventory and model, whose findings share FINDINGS (`Reviewer` in `janitor.py`).
 **Replaces:** the `sniffer` skill and `sniffer-sweep` schedule in the longitude repo (§12).
 
 Paths are relative to `src/nightshift/`.

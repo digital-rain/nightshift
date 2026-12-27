@@ -352,8 +352,9 @@ def register_worker_api(
             tasks_root, tasks_rel, run_id=run_id, task=task,
             block=block, report=report, now=datetime.now(UTC),
         )
+        title = janitor.reviewer_of_block(block).title.lower()
         commit_tasks(
-            tasks_root, f"nightshift: janitor report {task}", pathspecs=(tasks_rel,)
+            tasks_root, f"nightshift: {title} report {task}", pathspecs=(tasks_rel,)
         )
         return True
 
@@ -591,7 +592,7 @@ def register_worker_api(
         )
         cands = build_candidates(
             tasks_root, queue, default_model=cfg.default_model,
-            janitor_model=cfg.janitor_model, workflow_resolver=resolver,
+            review_models=janitor.run_models(cfg), workflow_resolver=resolver,
         )
         cand = next((c for c in cands if c.task == body.task), None)
         if cand is None or cand.workflow_error is not None:
@@ -727,7 +728,7 @@ def register_worker_api(
         candidates_by_queue = {
             q: build_candidates(
                 tasks_root, q, default_model=cfg.default_model,
-                janitor_model=cfg.janitor_model, workflow_resolver=workflow_resolver,
+                review_models=janitor.run_models(cfg), workflow_resolver=workflow_resolver,
             )
             for q in _all_queues()
             if queue_label(q) not in queue_pauses and queue_label(q) not in exclude

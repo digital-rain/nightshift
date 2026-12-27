@@ -1,4 +1,4 @@
-// Headless test for the Janitor's settings (janitor.js) and the timing inputs it
+// Headless test for the reviewers' settings (janitor.js) and the timing inputs it
 // shares with the task form (schedules.js).
 //
 // Loads the REAL modules against a small DOM shim and stubbed app globals.
@@ -38,19 +38,31 @@ const janitorState = (more = {}) => ({
   },
   settings: { areas_per_run: 1, max_findings: 3, max_thermo: 2, max_cleanup: 3, max_open: 20, thermo: true, cleanup: true, auto_promote: false, finding_priority: null, instructions: "" },
   limits: { areas_per_run: [1, 5], max_findings: [1, 10], max_thermo: [1, 10], max_cleanup: [1, 10], max_open: [1, 100] },
-  inventory: { repo: "shop", rows: [] }, pace: null, open: { findings: 0, queued: 0 }, removed: 0, last_run: null,
+  inventory: { repo: "shop", rows: [] }, pace: null, open: { findings: 0, queued: 0 }, waiting: 0, removed: 0, last_run: null,
   ...more,
 });
 
+// The Quant review's: the same without the further reviews.
+const quantState = (more = {}) => {
+  const data = janitorState();
+  for (const key of ["thermo", "max_thermo", "cleanup", "max_cleanup"]) {
+    delete data.settings[key];
+    delete data.limits[key];
+  }
+  return { ...data, ...more };
+};
+
+const REVIEWERS = new Function(`${ui("findings.js").match(/const REVIEWERS = \{[\s\S]*?\n\};/)[0]} return REVIEWERS;`)();
+
 // `answers` are given to the changes sent, in order; the last one repeats.
 function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
-  const shown = { data };
+  const shown = { data, quant: quantState() };
   const calls = [], asked = [], alerts = [], opened = [];
   const globals = {
     state: { activePlaylist: "side" },
     LIBRARY_QUEUE: "__library__",
     document: { activeElement: null, createElement: (t) => new Node(t), createDocumentFragment: () => new Node("frag") },
-    getJSON: async () => shown.data,
+    getJSON: async (url) => (url.startsWith("/api/quant") ? shown.quant : shown.data),
     sendJSON: async (url, method, body) => {
       if (url === "/api/schedules/preview") return { ok: true, data: { next: [] } };
       calls.push([method, url, body]);
@@ -83,21 +95,21 @@ function harness(data, { answers = [{ ok: true, data }], yes = true } = {}) {
       }
       return Object.assign(seg, { aria });
     },
-    JANITOR_ID: "_janitor",
+    REVIEWERS,
     namedQueue: (q) => `?queue=${q || ""}`,
   };
   const api = new Function(...Object.keys(globals), `${ui("schedules.js")}
     ${ui("janitor.js")}
-    return { janitorSection, janitorPace, saveJanitorDraft, refreshJanitor, reloadJanitor, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
-      page: () => janitorPage };`)(...Object.values(globals));
+    return { janitorSections, janitorPace, saveJanitorDrafts, refreshJanitor, reloadJanitor, toggleJanitor, janitorMenu, openJanitor, openScheduleDetail,
+      page: (id = "_janitor") => janitorPages.get(id) };`)(...Object.values(globals));
   return { api, shown, calls, asked, alerts, opened };
 }
 async function open(data, options, queue = "side") {
   const h = harness(data, options);
-  const section = h.api.janitorSection(queue);
+  const [section, quant] = h.api.janitorSections(queue);
   await settle();
   const pick = (aria, text) => all(section).find((n) => n.aria === aria).children.find((b) => b.textContent === text);
-  return { ...h, section, pick };
+  return { ...h, section, quant, pick };
 }
 
 const tests = [];
@@ -121,11 +133,11 @@ test("the switch is disabled, with the reason, when there is no repository", asy
 
 test("Save sends only what changed", async () => {
   const h = await open(janitorState());
-  assert.equal(await h.api.saveJanitorDraft(), null);
+  assert.equal(await h.api.saveJanitorDrafts(), null);
   assert.deepEqual(h.calls, []);
   Object.assign(h.api.page().draft, { max_findings: 5, finding_priority: 0 });
   h.api.page().draft.repeat.time = "04:30";
-  await h.api.saveJanitorDraft();
+  await h.api.saveJanitorDrafts();
   assert.deepEqual(h.calls, [["PUT", "/api/janitor?queue=side",
     { max_findings: 5, finding_priority: 0, schedule: "daily at 04:30" }]]);
 });
@@ -133,7 +145,7 @@ test("Save sends only what changed", async () => {
 test("a refused save returns the reason", async () => {
   const h = await open(janitorState(), { answers: [{ ok: false, data: { error: "too many" } }] });
   h.api.page().draft.max_open = 7;
-  assert.equal(await h.api.saveJanitorDraft(), "too many");
+  assert.equal(await h.api.saveJanitorDrafts(), "Janitor: too many");
   assert.equal(h.api.page().draft.max_open, 7, "the draft is kept");
 });
 
@@ -147,8 +159,8 @@ test("the switch saves the draft before it acts", async () => {
 
 test("the auto-promote switch states how many findings it promotes", async () => {
   const text = async (more) => textOf((await open(janitorState(more))).section);
-  assert.match(await text({ open: { findings: 4 } }), /Also promotes the 4 findings waiting now\./);
-  assert.match(await text({ open: { findings: 1 } }), /Also promotes the finding waiting now\./);
+  assert.match(await text({ open: { findings: 6 }, waiting: 4 }), /Also promotes the 4 findings waiting now\./);
+  assert.match(await text({ open: { findings: 6 }, waiting: 1 }), /Also promotes the finding waiting now\./);
   assert.doesNotMatch(await text(), /Also promotes/);
 });
 
@@ -183,15 +195,15 @@ test("another repository's inventory is asked about, then settled", async () => 
 
 test("the Scheduled tab's row uses the Janitor's own endpoints", async () => {
   const h = harness(janitorState());
-  await h.api.toggleJanitor({ active: true });
-  await h.api.toggleJanitor({ active: false, paused_reason: "operator" });
-  await h.api.toggleJanitor({ active: false, paused_reason: "run failed" });
+  await h.api.toggleJanitor({ id: "_janitor", active: true });
+  await h.api.toggleJanitor({ id: "_janitor", active: false, paused_reason: "operator" });
+  await h.api.toggleJanitor({ id: "_janitor", active: false, paused_reason: "run failed" });
   assert.deepEqual(h.calls, [
     ["PUT", "/api/janitor?queue=side", { on: false }],
     ["PUT", "/api/janitor?queue=side", { on: true }],
     ["POST", "/api/janitor/resume?queue=side", {}],
   ]);
-  const labels = (item) => h.api.janitorMenu(item).map(([label]) => label);
+  const labels = (item) => h.api.janitorMenu({ id: "_janitor", ...item }).map(([label]) => label);
   assert.deepEqual(labels({ active: true }), ["Run now", "Edit…"]);
   assert.deepEqual(labels({ active: false, paused_reason: "run failed" }), ["Run now", "Edit…", "Keep paused"]);
 });
@@ -200,10 +212,15 @@ test("opening the Janitor's schedule leads to its section on the info page", asy
   const h = harness(janitorState());
   h.api.openScheduleDetail("_janitor");
   assert.deepEqual(h.opened, ["side"]);
-  const section = h.api.janitorSection("side");
+  let [janitor, quant] = h.api.janitorSections("side");
   await settle();
-  assert.equal(section.scrolled, true);
-  h.api.openJanitor(null);
+  assert.deepEqual([janitor.scrolled, quant.scrolled], [true, undefined]);
+  h.api.openScheduleDetail("_quant");
+  [janitor, quant] = h.api.janitorSections("side");
+  await settle();
+  assert.deepEqual([janitor.scrolled, quant.scrolled], [undefined, true]);
+  h.opened.pop();
+  h.api.openJanitor(REVIEWERS._janitor, null);
   assert.equal(h.opened[1], "__library__");
 });
 
@@ -213,7 +230,7 @@ for (const [name, key, limit, label] of [["Thermo", "thermo", 2, "Thermo bugs pe
   assert.equal(field().value, limit);
   h.pick(`${name} review`, "No").pick();
   assert.equal(field(), undefined);
-  await h.api.saveJanitorDraft();
+  await h.api.saveJanitorDrafts();
   assert.deepEqual(h.calls[0][2], { [key]: false });
 });
 
@@ -299,14 +316,14 @@ test("coming back to the page shows the current state and keeps unsaved edits", 
   page.draft.max_findings = 7;
   page.draft.repeat.time = "04:30";
   page.edit = { kind: "area", name: "src/new", note: "" };
-  const now = janitorState({ open: { findings: 4, queued: 0 } });
+  const now = janitorState({ open: { findings: 6, queued: 0 }, waiting: 4 });
   now.settings.max_open = 50; // saved elsewhere meanwhile
   h.shown.data = now;
   await h.api.reloadJanitor();
   assert.match(textOf(h.section), /Also promotes the 4 findings/);
   assert.equal(page.edit.name, "src/new");
   assert.equal(page.draft.max_open, 50);
-  await h.api.saveJanitorDraft();
+  await h.api.saveJanitorDrafts();
   assert.deepEqual(h.calls, [["PUT", "/api/janitor?queue=side", { max_findings: 7, schedule: "daily at 04:30" }]]);
 });
 
@@ -317,8 +334,26 @@ test("coming back without edits takes the saved schedule", async () => {
   now.timing.rule.time = "05:00";
   h.shown.data = now;
   await h.api.reloadJanitor();
-  assert.equal(await h.api.saveJanitorDraft(), null);
+  assert.equal(await h.api.saveJanitorDrafts(), null);
   assert.deepEqual(h.calls, []);
+});
+
+test("the Quant review has its own section, draft and endpoints", async () => {
+  const h = await open(janitorState());
+  const text = textOf(h.quant);
+  assert.match(text, /Quant review/);
+  assert.match(text, /Findings per run/);
+  assert.doesNotMatch(text, /Thermo|Cleanup|undefined/);
+  h.api.page().draft.max_findings = 5;
+  h.api.page("_quant").draft.max_findings = 7;
+  await h.api.saveJanitorDrafts();
+  assert.deepEqual(h.calls, [
+    ["PUT", "/api/janitor?queue=side", { max_findings: 5 }],
+    ["PUT", "/api/quant?queue=side", { max_findings: 7 }],
+  ], "the page's Save saves both");
+  h.calls.length = 0;
+  await h.api.toggleJanitor({ id: "_quant", active: true });
+  assert.deepEqual(h.calls, [["PUT", "/api/quant?queue=side", { on: false }]]);
 });
 
 for (const [name, fn] of tests) {

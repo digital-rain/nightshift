@@ -2611,13 +2611,14 @@ function queueItemRow(item) {
     const badge = document.createElement("button");
     badge.type = "button";
     badge.className = "badge scheduled";
-    const janitor = item.schedule === JANITOR_ID;
-    badge.textContent = janitor ? "Janitor" : "scheduled";
-    badge.title = janitor ? "Open the Janitor's settings" : `Open the schedule: ${item.schedule}`;
+    const reviewer = REVIEWERS[item.schedule];
+    badge.textContent = reviewer ? reviewer.title : "scheduled";
+    badge.title = reviewer ? `Open the settings of ${reviewer.name}` : `Open the schedule: ${item.schedule}`;
     badge.addEventListener("click", (e) => { e.stopPropagation(); openScheduleDetail(item.schedule); });
     li.append(badge);
   }
-  if (item.found_by) li.append(smallBadge("found by Janitor", `Found by the run ${item.found_by}`));
+  // The Quant review's own badge says who found it.
+  if (item.found_by && item.review !== "quant") li.append(smallBadge("found by Janitor", `Found by the run ${item.found_by}`));
   if (item.review) li.append(reviewBadge(item.review));
   if (item.needs_decision) li.append(decisionBadge());
   // No "disabled" badge here: the status display carries that state (see
@@ -3769,9 +3770,9 @@ function historyRow(run, task) {
   if (task.schedule) {
     const stag = document.createElement("span");
     stag.className = "hrow-tag";
-    const janitor = task.schedule === JANITOR_ID;
-    stag.textContent = janitor ? "Janitor" : "scheduled";
-    stag.title = janitor ? "A Janitor run" : `Created by the schedule ${task.schedule}`;
+    const reviewer = REVIEWERS[task.schedule];
+    stag.textContent = reviewer ? reviewer.title : "scheduled";
+    stag.title = reviewer ? `A ${reviewer.title} run` : `Created by the schedule ${task.schedule}`;
     title.append(stag);
   }
   const meta = document.createElement("div");
@@ -4557,7 +4558,7 @@ function closePlaylistInfo() {
   state.playlistInfoName = null;
   state.playlistInfoData = null;
   setView(state.playlistInfoReturn);
-  // The repository or the Janitor may have changed there.
+  // The repository or a reviewer may have changed there.
   if (state.view === "queue") loadQueue();
 }
 
@@ -4566,7 +4567,7 @@ function renderPlaylistInfo() {
   const body = $("playlist-info-body");
   if (!name || !body) return;
   // Back from a page opened here: the fields still hold any unsaved edits, so
-  // only the Janitor's state is fetched again.
+  // only the reviewers' state is fetched again.
   if (state.playlistInfoData) { reloadJanitor(); return; }
   $("playlist-info-title").textContent = name === LIBRARY_QUEUE ? "Queue info" : "Playlist info";
   const url = name === LIBRARY_QUEUE
@@ -4619,7 +4620,7 @@ function buildPlaylistInfoContent(info) {
       { rows: 6, placeholder: "free-form notes (markdown)" }));
   }
 
-  body.append(janitorSection(isLibrary ? null : info.name));
+  body.append(...janitorSections(isLibrary ? null : info.name));
 
   const actions = document.createElement("div");
   actions.className = "detail-actions";
@@ -4737,8 +4738,8 @@ async function savePlaylistInfo(info, errEl) {
     if (errEl) { errEl.textContent = "name is required"; errEl.hidden = false; }
     return;
   }
-  // First, because a rename moves the Janitor and a new repository turns it off.
-  const janitorError = await saveJanitorDraft();
+  // First, because a rename moves the reviewers and a new repository turns them off.
+  const janitorError = await saveJanitorDrafts();
   if (janitorError) {
     if (errEl) { errEl.textContent = janitorError; errEl.hidden = false; }
     return;
@@ -6321,7 +6322,7 @@ function renderHistoryDetail() {
     body.append(err);
   }
 
-  if (rec.schedule === JANITOR_ID) body.append(janitorRunPanel(run, rec));
+  if (REVIEWERS[rec.schedule]) body.append(janitorRunPanel(run, rec));
 
   // BRIEF — the original prose captured at task start (read-only). Older runs
   // predate brief capture, so fall back to an explicit note.

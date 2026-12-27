@@ -1,41 +1,44 @@
-// The Janitor section of the playlist info page, and the Janitor's row in the
+// The sections of the playlist info page for the built-in reviewers (REVIEWERS in
+// findings.js): the Janitor and the Quant review. Also their rows in the
 // Scheduled tab. Loaded before app.js and shares its globals.
 //
 // The switch, the buttons and the inventory act at once. The other settings are
 // a draft, saved by the page's own Save or before any of those acts.
 
-// What the open info page shows: {queue, data, draft, ask, edit}. `ask` is the
-// repository the inventory describes when that has to be settled before turning
-// on; `edit` is the inventory row being added or edited.
-let janitorPage = null;
-// Set by openJanitor for the section's first paint: {queue, ask}.
+// What the open info page shows, by reviewer id: {reviewer, queue, data, draft,
+// ask, edit}. `ask` is the repository the inventory describes when that has to be
+// settled before turning on; `edit` is the inventory row being added or edited.
+const janitorPages = new Map();
+// Set by openJanitor for the section's first paint: {reviewer, queue, ask}.
 let janitorJump = null;
 
-function janitorURL(queue, path = "") {
-  return `/api/janitor${path}${namedQueue(queue)}`;
+const isShown = (page) => janitorPages.get(page.reviewer.id) === page;
+
+function janitorURL(reviewer, queue, path = "") {
+  return `/api/${reviewer.key}${path}${namedQueue(queue)}`;
 }
 
-function openJanitor(queue, ask = null) {
-  janitorJump = { queue, ask };
+function openJanitor(reviewer, queue, ask = null) {
+  janitorJump = { reviewer, queue, ask };
   openPlaylistInfo(queue ?? LIBRARY_QUEUE);
 }
 
 // Send a change that a still-failed run can block: ask, then delete it. Returns
 // the new state, null when refused, or {ask} when the inventory's repository has
 // to be settled first.
-async function sendJanitor(queue, method, path, body) {
-  const { ok, data } = await sendJSON(janitorURL(queue, path), method, body);
+async function sendJanitor(reviewer, queue, method, path, body) {
+  const { ok, data } = await sendJSON(janitorURL(reviewer, queue, path), method, body);
   if (ok) return data;
   if (data && data.inventory_repo) return { ask: data.inventory_repo };
   if (data && data.failed_run && !body.delete_failed_run) {
     if (!confirm(path === "/discover"
       ? `"${data.failed_run}" is still failed. Delete it and discover again?`
-      : `"${data.failed_run}" is still failed. Delete it and re-activate the Janitor?\n\n`
-        + "To keep it, cancel, then fix or retry it: the Janitor re-activates when it succeeds.",
+      : `"${data.failed_run}" is still failed. Delete it and re-activate ${reviewer.name}?\n\n`
+        + `To keep it, cancel, then fix or retry it: ${reviewer.name} re-activates when it succeeds.`,
     )) return null;
-    return sendJanitor(queue, method, path, { ...body, delete_failed_run: true });
+    return sendJanitor(reviewer, queue, method, path, { ...body, delete_failed_run: true });
   }
-  alert((data && data.error) || "could not change the Janitor");
+  alert((data && data.error) || `could not change ${reviewer.name}`);
   return null;
 }
 
@@ -43,21 +46,23 @@ async function sendJanitor(queue, method, path, body) {
 
 async function toggleJanitor(item, on = !item.active) {
   const queue = state.activePlaylist;
+  const reviewer = REVIEWERS[item.id];
   const resuming = on && item.paused_reason && item.paused_reason !== "operator";
   const result = resuming
-    ? await sendJanitor(queue, "POST", "/resume", {})
-    : await sendJanitor(queue, "PUT", "", { on });
-  if (result && result.ask) openJanitor(queue, result.ask);
+    ? await sendJanitor(reviewer, queue, "POST", "/resume", {})
+    : await sendJanitor(reviewer, queue, "PUT", "", { on });
+  if (result && result.ask) openJanitor(reviewer, queue, result.ask);
   else await loadQueue();
 }
 
 function janitorMenu(item) {
+  const reviewer = REVIEWERS[item.id];
   const entries = [
     ["Run now", async () => {
-      await sendJanitor(state.activePlaylist, "POST", "/run", {});
+      await sendJanitor(reviewer, state.activePlaylist, "POST", "/run", {});
       await loadQueue();
     }],
-    ["Edit…", () => openJanitor(state.activePlaylist)],
+    ["Edit…", () => openJanitor(reviewer, state.activePlaylist)],
   ];
   if (!item.active && item.paused_reason !== "operator") {
     entries.push(["Keep paused", () => toggleJanitor(item, false)]);
@@ -86,21 +91,27 @@ function janitorChanges({ data, draft }) {
   return changes;
 }
 
-// Save the draft; returns the error to show, or null.
-async function saveJanitorDraft() {
-  const page = janitorPage;
-  if (!page) return null;
+// Save every reviewer's draft; returns the first error to show, or null.
+async function saveJanitorDrafts() {
+  for (const page of janitorPages.values()) {
+    const error = await saveJanitorDraft(page);
+    if (error) return `${page.reviewer.title}: ${error}`;
+  }
+  return null;
+}
+
+async function saveJanitorDraft(page) {
   const changes = janitorChanges(page);
   if (!Object.keys(changes).length) return null;
-  const { ok, data } = await sendJSON(janitorURL(page.queue), "PUT", changes);
-  if (!ok) return (data && data.error) || "could not save the Janitor's settings";
+  const { ok, data } = await sendJSON(janitorURL(page.reviewer, page.queue), "PUT", changes);
+  if (!ok) return (data && data.error) || `could not save the settings of ${page.reviewer.name}`;
   showJanitor(page, data);
   return null;
 }
 
 // Save the draft, then act. `act` returns what sendJanitor does.
 async function janitorAct(page, act) {
-  const error = await saveJanitorDraft();
+  const error = await saveJanitorDraft(page);
   if (error) { alert(error); return; }
   const result = await act();
   if (!result) return;
@@ -111,7 +122,7 @@ async function janitorAct(page, act) {
   }
   page.ask = null;
   // Run now answers with the run, not the state.
-  showJanitor(page, result.settings ? result : await getJSON(janitorURL(page.queue)));
+  showJanitor(page, result.settings ? result : await getJSON(janitorURL(page.reviewer, page.queue)));
 }
 
 function showJanitor(page, data) {
@@ -123,15 +134,18 @@ function showJanitor(page, data) {
 // Called with the page's periodic refresh: while a run is open, show what it does
 // to the inventory. Never repaints over something the operator is editing.
 async function refreshJanitor() {
-  const page = janitorPage;
-  const idle = () => page && page === janitorPage && page.section.isConnected
+  await Promise.all([...janitorPages.values()].map(refreshPage));
+}
+
+async function refreshPage(page) {
+  const idle = () => isShown(page) && page.section.isConnected
     && page.data.timing.open_run && !page.edit && !page.ask
     && !page.section.contains(document.activeElement)
     && !Object.keys(janitorChanges(page)).length;
   if (!idle()) return;
   const before = page.data;
   let data;
-  try { data = await getJSON(janitorURL(page.queue)); } catch { return; }
+  try { data = await getJSON(janitorURL(page.reviewer, page.queue)); } catch { return; }
   if (page.data !== before || !idle()) return;
   if (JSON.stringify(data) !== JSON.stringify(before)) showJanitor(page, data);
 }
@@ -139,11 +153,13 @@ async function refreshJanitor() {
 // Back on the page from a run opened here, which may have moved on since: show
 // the current state under the unsaved edits.
 async function reloadJanitor() {
-  const page = janitorPage;
-  if (!page) return;
+  await Promise.all([...janitorPages.values()].map(reloadPage));
+}
+
+async function reloadPage(page) {
   let data;
-  try { data = await getJSON(janitorURL(page.queue)); } catch { return; }
-  if (page !== janitorPage || page.section.contains(document.activeElement)) return;
+  try { data = await getJSON(janitorURL(page.reviewer, page.queue)); } catch { return; }
+  if (!isShown(page) || page.section.contains(document.activeElement)) return;
   if (JSON.stringify(data) === JSON.stringify(page.data)) return;
   const { schedule, timezone, ...settings } = janitorChanges(page);
   const draft = { ...janitorDraft(data), ...settings };
@@ -154,22 +170,39 @@ async function reloadJanitor() {
 
 // ----- the section ---------------------------------------------------------
 
-function janitorSection(queue) {
-  const section = document.createElement("section");
-  section.className = "janitor-section";
-  section.setAttribute("aria-label", "Janitor");
-  janitorPage = null;
-  getJSON(janitorURL(queue)).then((data) => {
-    if (!section.isConnected) return;
-    const jump = janitorJump && janitorJump.queue === queue ? janitorJump : null;
-    janitorJump = null;
-    janitorPage = { queue, section, ask: jump && jump.ask, edit: null };
-    showJanitor(janitorPage, data);
-    if (jump) section.scrollIntoView({ block: "start" });
-  }).catch((e) => {
-    section.append(janitorNote(`The Janitor's settings can't be shown: ${e.message}`));
+// A section for each reviewer. The page scrolls to the one it was opened for once
+// all of them are filled, because one above it would push it down.
+function janitorSections(queue) {
+  const jump = janitorJump && janitorJump.queue === queue ? janitorJump : null;
+  janitorJump = null;
+  janitorPages.clear();
+  const filled = [];
+  const sections = Object.values(REVIEWERS).map((reviewer) => {
+    const section = document.createElement("section");
+    section.className = "janitor-section";
+    section.setAttribute("aria-label", reviewer.title);
+    const wanted = jump && jump.reviewer === reviewer;
+    filled.push(fillSection(section, reviewer, queue, wanted ? jump.ask : null)
+      .then(() => (wanted ? section : null)));
+    return section;
   });
-  return section;
+  Promise.all(filled).then((all) => {
+    const target = all.find(Boolean);
+    if (target && target.isConnected) target.scrollIntoView({ block: "start" });
+  });
+  return sections;
+}
+
+async function fillSection(section, reviewer, queue, ask) {
+  try {
+    const data = await getJSON(janitorURL(reviewer, queue));
+    if (!section.isConnected) return;
+    const page = { reviewer, queue, section, ask, edit: null };
+    janitorPages.set(reviewer.id, page);
+    showJanitor(page, data);
+  } catch (e) {
+    section.append(janitorNote(`The settings of ${reviewer.name} can't be shown: ${e.message}`));
+  }
 }
 
 function janitorNote(text) {
@@ -202,21 +235,20 @@ function janitorField(label, ...controls) {
 }
 
 function paintJanitor(page) {
-  const { section, data, draft, queue } = page;
+  const { section, data, draft, queue, reviewer } = page;
   const rerender = () => paintJanitor(page);
   section.innerHTML = "";
   const title = document.createElement("h3");
   title.className = "detail-h";
-  title.textContent = "Janitor";
-  section.append(title, janitorNote(
-    "Reviews this playlist's repository on a schedule. What it finds waits in FINDINGS, on Up Next, until you promote it."));
+  title.textContent = reviewer.title;
+  section.append(title, janitorNote(reviewer.about));
 
-  const send = (method, path, body) => () => sendJanitor(queue, method, path, body);
+  const send = (method, path, body) => () => sendJanitor(reviewer, queue, method, path, body);
   const act = (method, path, body) => () => janitorAct(page, send(method, path, body));
   const blocked = !data.on && !!data.unavailable;
   const row = document.createElement("div");
   row.className = "settings-row";
-  row.append(labeledSegment("", "Janitor", blocked, null, [
+  row.append(labeledSegment("", reviewer.title, blocked, null, [
     ["On", () => data.on, () => { if (!data.on) act("PUT", "", { on: true })(); }],
     ["Off", () => !data.on, () => { if (data.on) act("PUT", "", { on: false })(); }],
   ]));
@@ -237,12 +269,12 @@ function paintJanitor(page) {
   schedule.classList.add("repeat-control");
   section.append(schedule);
 
-  section.append(janitorField("Thermo review", labeledSegment("", "Thermo review", false, rerender, [
+  if ("thermo" in draft) section.append(janitorField("Thermo review", labeledSegment("", "Thermo review", false, rerender, [
     ["Yes", () => draft.thermo, () => { draft.thermo = true; }],
     ["No", () => !draft.thermo, () => { draft.thermo = false; }],
   ]), janitorNote(
     "A second, stricter review of the same areas, for correctness, security and structure. It makes each run longer and costlier.")));
-  section.append(janitorField("Cleanup review", labeledSegment("", "Cleanup review", false, rerender, [
+  if ("cleanup" in draft) section.append(janitorField("Cleanup review", labeledSegment("", "Cleanup review", false, rerender, [
     ["Yes", () => draft.cleanup, () => { draft.cleanup = true; }],
     ["No", () => !draft.cleanup, () => { draft.cleanup = false; }],
   ]), janitorNote(
@@ -252,7 +284,7 @@ function paintJanitor(page) {
   numbers.className = "janitor-numbers";
   numbers.append(
     janitorNumber(page, "areas_per_run", "Areas per run"),
-    janitorNumber(page, "max_findings", "Bugs per run"),
+    janitorNumber(page, "max_findings", reviewer.quota),
     ...(draft.thermo ? [janitorNumber(page, "max_thermo", "Thermo bugs per run")] : []),
     ...(draft.cleanup ? [janitorNumber(page, "max_cleanup", "Cleanup items per run")] : []),
     janitorNumber(page, "max_open", "Skip runs at this many open"),
@@ -270,15 +302,15 @@ function paintJanitor(page) {
     ["No", () => !draft.auto_promote, () => { draft.auto_promote = false; }],
   ]), janitorNote(
     "Moves every finding to UP NEXT and accepts the recommended decisions, so workers start on them without you. One that needs a decision but recommends none arrives disabled."));
-  const waiting = data.open.findings;
+  const { waiting } = data;
   if (waiting && !data.settings.auto_promote) {
     auto.append(janitorNote(
       `Also promotes the ${waiting === 1 ? "finding" : `${waiting} findings`} waiting now.`));
   }
   section.append(auto);
 
-  const instructions = markdownField("Extra instructions", draft.instructions, "janitor-instructions",
-    { rows: 4, placeholder: "added to the Janitor's standing instructions (markdown)" });
+  const instructions = markdownField("Extra instructions", draft.instructions, `${reviewer.key}-instructions`,
+    { rows: 4, placeholder: `added to the standing instructions of ${reviewer.name} (markdown)` });
   instructions.querySelector("textarea").addEventListener("input", (e) => {
     draft.instructions = e.target.value;
   });
@@ -286,7 +318,7 @@ function paintJanitor(page) {
 
   if (data.removed) {
     const forget = janitorButton("Forget removed findings", async () => {
-      if (confirm("The Janitor may then report them again. Forget them?")) {
+      if (confirm("They may then be reported again. Forget them?")) {
         await act("DELETE", "/removed", {})();
       }
     });
@@ -317,7 +349,7 @@ function janitorQuestion(page) {
   const box = document.createElement("div");
   box.className = "janitor-question";
   const answer = (fresh) => () => janitorAct(page, () =>
-    sendJanitor(page.queue, "PUT", "", { on: true, new_inventory: fresh }));
+    sendJanitor(page.reviewer, page.queue, "PUT", "", { on: true, new_inventory: fresh }));
   const row = document.createElement("div");
   row.className = "settings-row";
   row.append(
@@ -424,13 +456,13 @@ function inventoryTitle({ inventory, settings, pace }) {
 
 // Discover asks an agent to list what is worth reviewing. It only adds rows.
 function inventoryDiscover(page) {
-  const { data, queue } = page;
+  const { data, queue, reviewer } = page;
   const run = data.timing.open_run;
   const row = document.createElement("div");
   row.className = "settings-row";
   const button = janitorButton("Discover", () => {
     page.inventoryOpen = true;  // to stay open when the rows arrive
-    return janitorAct(page, () => sendJanitor(queue, "POST", "/discover", {}));
+    return janitorAct(page, () => sendJanitor(reviewer, queue, "POST", "/discover", {}));
   });
   let note = data.inventory.rows.length
     ? "Looks for areas and concepts that are not listed yet. Your rows stay as they are, and ones you removed are not added again."
@@ -480,7 +512,7 @@ function inventoryRow(page, row) {
   el.append(
     main,
     janitorButton(row.disabled ? "Enable" : "Disable", () => janitorAct(page, () =>
-      sendJanitor(page.queue, "PUT", "/inventory", { rows: [{
+      sendJanitor(page.reviewer, page.queue, "PUT", "/inventory", { rows: [{
         kind: row.kind, name: row.name, disabled: !row.disabled, was: { kind: row.kind, name: row.name },
       }] })), "link-btn"),
     janitorButton("Edit", () => {
@@ -489,7 +521,7 @@ function inventoryRow(page, row) {
     }, "link-btn"),
     janitorButton("Remove", async () => {
       if (!confirm(`Remove ${row.name} from the inventory?`)) return;
-      await janitorAct(page, () => sendJanitor(page.queue, "PUT", "/inventory",
+      await janitorAct(page, () => sendJanitor(page.reviewer, page.queue, "PUT", "/inventory",
         { removed: [{ kind: row.kind, name: row.name }] }));
     }, "link-btn"),
   );
@@ -516,7 +548,7 @@ function inventoryForm(page) {
     input("Path or concept", "name"),
     input("Note", "note"),
     janitorButton("Save row", () => janitorAct(page, async () => {
-      const result = await sendJanitor(page.queue, "PUT", "/inventory", { rows: [edit] });
+      const result = await sendJanitor(page.reviewer, page.queue, "PUT", "/inventory", { rows: [edit] });
       if (result) page.edit = null;
       return result;
     })),

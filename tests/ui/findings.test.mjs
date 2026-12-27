@@ -37,6 +37,8 @@ const finding = (name, more = {}) => ({
   name, title: `Title ${name}`, locations: ["src/a.py:1"], found_by: "r", needs_decision: false, new: false, ...more,
 });
 
+const reviewer = (id, more = {}) => ({ id, on: true, timing: null, auto_promote: false, last_run: null, ...more });
+
 // The section, holding `names`; `answer` is what every request returns.
 function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {}, pages = {} } = {}) {
   const els = {};
@@ -44,7 +46,7 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
   const state = {
     view: "queue", activePlaylist: null, queue: [], sortMode: "manual",
     selectedTask: "t", selectedTasks: new Set(["t"]), selectedFindings: new Set(),
-    findings: { findings: names.map((n) => finding(n)), on: true, timing: null, auto_promote: false, last_run: null },
+    findings: { findings: names.map((n) => finding(n)), reviewers: [reviewer("_janitor")] },
   };
   const calls = [], asked = [], alerts = [];
   const globals = {
@@ -66,6 +68,8 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
     openTaskDetail: async () => { state.view = "detail"; state.detailReturn = "now"; },
     expando: () => { const panel = new Node(); return { panel, body: panel }; },
     openActionMenu: (_a, entries) => { state.menu = entries; },
+    sendJanitor: async (r, ...a) => { calls.push([r.id, ...a]); },
+    openJanitor: (r) => { state.opened = r.id; },
     labeledSegment: (_l, _a, _k, redraw, options) =>
       Object.assign(new Node(), { pick: (t) => { options.find(([x]) => x === t)[2](true); redraw(); } }),
     clearDetailState: () => {},
@@ -76,7 +80,7 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
     metaGrid: (pairs) => Object.assign(new Node(), { textContent: pairs.flat().join(" ") }),
   };
   const api = new Function(...Object.keys(globals), "dragTask", `${ui("findings.js")}
-    return { namedQueue, renderFindings, syncFold, toggleFold, selectFinding, findingTargets, findingsKeydown,
+    return { namedQueue, loadFindings, renderFindings, syncFold, toggleFold, selectFinding, findingTargets, findingsKeydown,
       findingsEmptyText, promoteFindings, promotable, wireFindings, removeFindings, reorderFindings, dropBefore, janitorRunPanel, openTaskIn, openFindingMenu, decisionField, openFinding, renderFindingDetail };`)(...Object.values(globals), null);
   return { $, state, api, calls, asked, alerts, store };
 }
@@ -84,11 +88,14 @@ function harness(names, { answer = { ok: true, data: {} }, yes = true, store = {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test("the section is hidden only when the Janitor is off and nothing waits", () => {
+test("the section is hidden only when every reviewer is off and nothing waits", () => {
   const h = harness([]);
   h.api.renderFindings();
   assert.equal(h.$("findings-section").hidden, false);
-  h.state.findings.on = false;
+  h.state.findings.reviewers = [reviewer("_janitor", { on: false }), reviewer("_quant")];
+  h.api.renderFindings();
+  assert.equal(h.$("findings-section").hidden, false);
+  h.state.findings.reviewers[1].on = false;
   h.api.renderFindings();
   assert.equal(h.$("findings-section").hidden, true);
   h.state.findings.findings = [finding("a")];
@@ -323,7 +330,8 @@ test("reordering keeps the moved findings in list order", async () => {
 });
 
 test("an empty section says what happened and what is next", () => {
-  const { findingsEmptyText } = harness([]).api;
+  const { api } = harness([]);
+  const findingsEmptyText = (more) => api.findingsEmptyText({ reviewers: [reviewer("_janitor", more), reviewer("_quant", { on: false })] });
   const timing = { active: true, next: ["x"], timezone: "UTC" };
   const last = { rows: [{ name: "billing" }], survey: false, at: "x" };
   assert.equal(findingsEmptyText({ last_run: null, timing, auto_promote: false }),
@@ -334,6 +342,8 @@ test("an empty section says what happened and what is next", () => {
   assert.match(findingsEmptyText({
     last_run: last, timing: { ...timing, text: "Paused: last run failed", attention: true }, auto_promote: false,
   }), /Paused: last run failed\.$/);
+  assert.equal(api.findingsEmptyText({ reviewers: [reviewer("_janitor", { last_run: last }), reviewer("_quant", { timing })] }),
+    "No findings waiting. Janitor: The last run reviewed billing (2h ago). Quant review: No run has reported yet. Next run Fri 09:00.");
 });
 
 test("a run in History shows its rows and the findings that still exist", async () => {
@@ -342,7 +352,7 @@ test("a run in History shows its rows and the findings that still exist", async 
     "/api/queue?queue=side": [{ task: "c", title: "Title c", found_by: "run-1" }, { task: "d", title: "Title d" }],
   } });
   const panel = async (workflow) => {
-    const p = h.api.janitorRunPanel({ playlist: "side" }, { task: "run-1", workflow });
+    const p = h.api.janitorRunPanel({ playlist: "side" }, { task: "run-1", schedule: "_janitor", workflow });
     await new Promise((r) => setTimeout(r, 0));
     return p;
   };
@@ -353,7 +363,7 @@ test("a run in History shows its rows and the findings that still exist", async 
   assert.match(textOf(await panel({ rows: [], survey: true })), /Survey of the repository/);
 });
 
-test("Stats counts Janitor runs apart from tasks", async () => {
+test("Stats counts the reviewers' runs apart from tasks", async () => {
   const document = { createElement: (t) => new Node(t), createElementNS: (_n, t) => new Node(t) };
   const window = {};
   new Function("window", "document", ui("analytics.js"))(window, document);
@@ -369,11 +379,12 @@ test("Stats counts Janitor runs apart from tasks", async () => {
     await new Promise((r) => setTimeout(r, 0));
     return textOf(box);
   };
-  const both = await page([run("a", null, true), run("_janitor-run-1", "_janitor", false)]);
+  const both = await page([run("a", null, true), run("_janitor-run-1", "_janitor", false), run("_quant-run-1", "_quant", false)]);
   assert.match(both, /Janitor\s+Runs\s+1 reviews of the repository/);
+  assert.match(both, /Quant review\s+Runs\s+1 reviews of the repository/);
   const tasksOnly = await page([run("a", null, true)]);
-  assert.doesNotMatch(tasksOnly, /Janitor/);
-  // Everything but the card reads the same without the Janitor's run.
+  assert.doesNotMatch(tasksOnly, /Janitor|Quant review/);
+  // Everything but the card reads the same without the reviewers' runs.
   const words = (text) => text.replace(/Janitor\s+Runs.*panels above\./, "").replace(/\s+/g, " ");
   assert.equal(words(both), words(tasksOnly));
 });
@@ -381,7 +392,7 @@ test("Stats counts Janitor runs apart from tasks", async () => {
 test("Run now says what an open run is doing, and is hidden without a Janitor", () => {
   const { api, state, $ } = harness(["a"]);
   const shown = (timing) => {
-    state.findings.timing = timing;
+    state.findings.reviewers = [reviewer("_janitor", { timing }), reviewer("_quant")];
     api.renderFindings();
     const b = $("findings-run");
     return [b.hidden, b.disabled, b.textContent];
@@ -391,6 +402,53 @@ test("Run now says what an open run is doing, and is hidden without a Janitor", 
   assert.deepEqual(shown({ open_run: { waiting: "running" } }), [false, true, "Running…"]);
   assert.deepEqual(shown({ open_run: { waiting: "next in line" } }), [false, true, "Run queued"]);
   assert.deepEqual(shown({ open_run: { failed: true } }), [false, false, "Run now"]);
+});
+
+test("with two reviewers Run now asks which, and offers those that can start", async () => {
+  const { api, state, calls, $ } = harness(["a"]);
+  const set = (janitor, quant) => {
+    state.findings.reviewers = [
+      reviewer("_janitor", { timing: { open_run: janitor } }), reviewer("_quant", { timing: { open_run: quant } })];
+    api.renderFindings();
+  };
+  $("findings-run").getBoundingClientRect = () => ({});
+  api.wireFindings();
+  const click = () => $("findings-run").on.click({ stopPropagation() {} });
+  set(null, null);
+  assert.equal($("findings-run").textContent, "Run now…");
+  click();
+  assert.deepEqual(state.menu.map(([t]) => t), ["Janitor", "Quant review"]);
+  set({ waiting: "running" }, null);
+  assert.equal($("findings-run").disabled, false);
+  click();
+  assert.deepEqual(state.menu.map(([t]) => t), ["Quant review"]);
+  await state.menu[0][1]();
+  assert.deepEqual(calls, [["_quant", null, "POST", "/run", {}]]);
+  set({ waiting: "running" }, { waiting: "next in line" });
+  assert.equal($("findings-run").disabled, true);
+  // One that is off does not turn the button into a menu.
+  set(null, null);
+  state.findings.reviewers[0].on = false;
+  click();
+  assert.equal(calls.length, 2);
+});
+
+test("findings from a manager that is older than the page still show", async () => {
+  const h = harness([], { pages: { "/api/findings?queue=": { findings: [finding("a")], on: true, timing: null } } });
+  await h.api.loadFindings();
+  h.api.renderFindings();
+  assert.equal(h.$("findings-section").hidden, false);
+  assert.equal(h.$("findings").children.length, 1);
+  assert.equal(h.$("findings-run").hidden, true);
+});
+
+test("the Quant review's findings are tagged", () => {
+  const h = harness([]);
+  h.state.findings.findings = [finding("a", { review: "quant" }), finding("b")];
+  h.api.renderFindings();
+  const [a, b] = h.$("findings").children.map(textOf);
+  assert.match(a, /Quant review/);
+  assert.doesNotMatch(b, /Quant review/);
 });
 
 test("a task opened by a link goes back to the page the link was on", async () => {

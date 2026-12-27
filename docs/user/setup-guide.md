@@ -195,9 +195,24 @@ Use it again when the repository has grown: it adds what is missing and leaves y
 *Disable* keeps a row but skips it in every run until you choose *Enable*.
 The model is *Janitor model* in Settings → Models, and changing it needs a manager restart.
 
+### 10. Review the numbers on a schedule
+
+Below the Janitor on the same page is the *Quant review*, also off until you turn it on.
+It works like the Janitor but asks only whether the numbers are right: formulas and algorithms, trade pricing, EV and R, options, scenarios, projections, sizing and risk, backtests, and the research, models and theses in the repository.
+Each finding shows the worked example that proves it.
+
+It has its own switch, schedule, limits, priority, auto-promote, instructions and inventory, and its first run lists only what has numbers to check.
+Its findings wait under *FINDINGS* with the Janitor's, tagged *Quant review*, and keep the tag when promoted.
+Each reviewer is told what the other has already filed.
+With both on, *Run now* above the findings asks which one to start.
+The model is *Quant review model* in Settings → Models, and changing it needs a manager restart.
+
+It reviews what is in the repository.
+Theses or research kept only in a database are out of its reach; it can check the code, prompts and documents that produce them.
+
 ## What one worker runs at once
 
-A worker runs one ordinary task and one scheduled run (such as the Janitor) at the same time.
+A worker runs one ordinary task and one scheduled run (such as the Janitor or the Quant review) at the same time.
 Scheduled runs take turns among themselves, and so do ordinary tasks.
 The Workers page and the worker's own Now page list everything that is running.
 Expect up to two agents at once per worker, and allow for that in its machine and model limits.

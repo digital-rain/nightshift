@@ -351,10 +351,10 @@ def register_playlist_api(
             found = playlists_mod.rescan_into_playlists(
                 tasks_root, repo_names, skip={tasks_repo}
             )
-            # As in _save_repo: the inventory describes the old repo.
+            # As in _save_repo: the inventories describe the old repo.
             for name in found["configured"]:
                 if _queue_repo(name) != before.get(name):
-                    janitor.turn_off(tasks_root, playlists_mod.tasks_rel(name))
+                    janitor.turn_all_off(tasks_root, playlists_mod.tasks_rel(name))
             return found
 
         result = await _tasks_job(

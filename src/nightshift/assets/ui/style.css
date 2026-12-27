@@ -262,6 +262,7 @@ body {
 .schedule-row { cursor: pointer; }
 .schedule-main { flex: 1; min-width: 0; }
 .schedule-detail { color: var(--text-dim); font-size: 12px; }
+.badge.quant { color: var(--accent); border-color: var(--accent); }
 .badge.schedule-attention { color: var(--warn); border-color: var(--warn); }
 button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px; }
 .link-btn { background: none; border: none; padding: 0; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
@@ -288,7 +289,7 @@ button.badge { background: none; cursor: pointer; font: inherit; font-size: 11px
 .findings-section { margin-top: 24px; }
 .findings-section .queue-upnext-actions { gap: 8px; }
 .ghost-btn:disabled { opacity: 0.45; cursor: default; }
-/* The playlist info page's Janitor section. */
+/* The playlist info page's sections for the Janitor and the Quant review. */
 .janitor-section { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; padding-top: 16px; border-top: 1px solid var(--border); }
 .janitor-section .ctl-note { margin: 0; }
 .janitor-section .settings-row { align-items: center; }

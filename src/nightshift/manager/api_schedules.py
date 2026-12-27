@@ -49,10 +49,10 @@ class ScheduleOps:
     release: Callable[[str | None, str, str], Awaitable[None]]
 
 
-def _not_janitor(schedule_id: str) -> None:
-    """Refuse the Janitor here, so its limit and settings cannot be bypassed."""
+def _not_reserved(schedule_id: str) -> None:
+    """Refuse the reviewers here, so their limits and settings cannot be bypassed."""
     try:
-        schedules.refuse_janitor(schedule_id)
+        schedules.refuse_reserved(schedule_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -169,8 +169,10 @@ def register_schedules_api(
             "error": item.error,
             "next": [schedules.stamp(s) for s in item.upcoming(now)],
             "held": (
-                janitor.limit_reason(tasks_root, playlists_mod.tasks_rel(queue))
-                if item.id == schedules.JANITOR_ID and run is None else None
+                janitor.limit_reason(
+                    tasks_root, playlists_mod.tasks_rel(queue), janitor.REVIEWERS[item.id]
+                )
+                if item.id in janitor.REVIEWERS and run is None else None
             ),
             "clock_ahead": item.last_slot is not None and item.last_slot > now,
             "playlist_disabled": playlists_mod.is_disabled(tasks_root, queue),
@@ -282,7 +284,7 @@ def register_schedules_api(
             {**brief, "task": None, "disabled": not item.active, "timing": view}
         )
 
-    @app.delete("/api/schedules/{schedule_id}", dependencies=[Depends(_not_janitor)])
+    @app.delete("/api/schedules/{schedule_id}", dependencies=[Depends(_not_reserved)])
     async def delete_schedule(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -295,7 +297,7 @@ def register_schedules_api(
             return _missing()
         return JSONResponse({"deleted": True})
 
-    @app.post("/api/schedules/{schedule_id}/pause", dependencies=[Depends(_not_janitor)])
+    @app.post("/api/schedules/{schedule_id}/pause", dependencies=[Depends(_not_reserved)])
     async def pause_schedule(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -308,7 +310,7 @@ def register_schedules_api(
             return _missing()
         return JSONResponse({"active": False})
 
-    @app.post("/api/schedules/{schedule_id}/resume", dependencies=[Depends(_not_janitor)])
+    @app.post("/api/schedules/{schedule_id}/resume", dependencies=[Depends(_not_reserved)])
     async def resume_schedule(
         schedule_id: str, body: ScheduleResume | None = None,
         queue: str | None = None,
@@ -324,7 +326,7 @@ def register_schedules_api(
             return _missing()
         return refused or JSONResponse({"active": True})
 
-    @app.post("/api/schedules/{schedule_id}/run", dependencies=[Depends(_not_janitor)])
+    @app.post("/api/schedules/{schedule_id}/run", dependencies=[Depends(_not_reserved)])
     async def run_schedule(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:
@@ -340,7 +342,7 @@ def register_schedules_api(
             return JSONResponse({"error": str(exc)}, status_code=409)
         return JSONResponse({"task": task})
 
-    @app.post("/api/schedules/{schedule_id}/reset-position", dependencies=[Depends(_not_janitor)])
+    @app.post("/api/schedules/{schedule_id}/reset-position", dependencies=[Depends(_not_reserved)])
     async def reset_position(
         schedule_id: str, queue: str | None = None
     ) -> JSONResponse:

@@ -256,19 +256,20 @@ def build_work_order(
             # The step's max_turns overrides the inherited blob value.
             config_blob["max_turns"] = step_max_turns(step, config_blob["max_turns"])
 
-    # Janitor run: the manager picks what to review and says what is already
+    # Janitor or Quant review run: the manager picks what to review and says what is already
     # filed. The standing instructions ride along, like a workflow prompt, so an
     # operator's copy reaches every worker.
-    if janitor.is_run(meta):
-        config_blob["model"] = cfg.janitor_model or cfg.default_model
+    if reviewer := janitor.reviewer_of_run(meta):
+        config_blob["model"] = janitor.run_models(cfg)[reviewer.id]
         config_blob["janitor"] = janitor.work_block(
             tasks_root, tasks_rel, repo,
-            resolve_prompt_text(workspace, "janitor.md") or "",
+            resolve_prompt_text(workspace, reviewer.prompt) or "",
             survey=meta.get(janitor.SURVEY_KEY) is True,
             review_texts={
                 review: resolve_prompt_text(workspace, f"janitor-{review}.md") or ""
-                for review in janitor.REVIEWS
+                for review in reviewer.reviews
             },
+            reviewer=reviewer,
         )
 
     # Docs resolution pass (spec §3.1 / plan phase 2). A task with neither

@@ -91,7 +91,7 @@ function repeatControl(brief, draft, rerender, locked) {
     const link = document.createElement("button");
     link.type = "button";
     link.className = "link-btn";
-    link.textContent = owner === JANITOR_ID ? "the Janitor" : owner;
+    link.textContent = REVIEWERS[owner] ? REVIEWERS[owner].name : owner;
     link.addEventListener("click", () => openScheduleDetail(owner));
     note.append(link, ". Changes here affect this run only.");
     wrap.append(note);
@@ -247,7 +247,7 @@ function renderSchedules() {
 }
 
 // One line on what the schedule is doing: [text, needs attention]. `held` is why
-// the Janitor may not start a run: too much open work, or every row disabled.
+// a reviewer may not start a run: too much open work, or every row disabled.
 function scheduleState(item) {
   if (item.error) return [`Can't run: ${item.error}`, true];
   if (item.clock_ahead) return ["Its last run is dated in the future", true];
@@ -309,7 +309,7 @@ function scheduleRow(item) {
   toggle.textContent = item.active ? "Pause" : "Re-activate";
   toggle.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (item.id === JANITOR_ID) toggleJanitor(item);
+    if (REVIEWERS[item.id]) toggleJanitor(item);
     else if (item.active) scheduleAction(item, "pause");
     else resumeSchedule(item);
   });
@@ -330,7 +330,7 @@ function scheduleRow(item) {
 }
 
 function openScheduleMenu(anchor, item) {
-  if (item.id === JANITOR_ID) {
+  if (REVIEWERS[item.id]) {
     openActionMenu(anchor, janitorMenu(item));
     return;
   }
@@ -405,8 +405,8 @@ async function deleteSchedule(item) {
 // --------------------------------------------------------------------------
 
 function openScheduleDetail(id) {
-  if (id === JANITOR_ID) {
-    openJanitor(state.activePlaylist);
+  if (REVIEWERS[id]) {
+    openJanitor(REVIEWERS[id], state.activePlaylist);
     return;
   }
   clearDetailState();

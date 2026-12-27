@@ -13,7 +13,7 @@ from nightshift import playlists
 from nightshift._paths import asset
 from nightshift.git.store import commit_dispatch, commit_tasks
 from nightshift.git.worktrees import queue_slug
-from nightshift.prompts import REVIEWS
+from nightshift.prompts import QUANT, REVIEWS
 from nightshift.queue_config import (
     apply_play_filter,
     load_order,
@@ -44,8 +44,9 @@ def resolve_title(task: str, meta: dict) -> str:
 
 
 def review_of(meta: dict) -> str | None:
-    """Which of :data:`REVIEWS` a finding, or the task it became, is from."""
-    return next((review for review in REVIEWS if meta.get(review) is True), None)
+    """Which of :data:`REVIEWS`, or :data:`QUANT`, a finding or the task it
+    became is from. None for the Janitor's first review."""
+    return next((r for r in (QUANT, *REVIEWS) if meta.get(r) is True), None)
 
 
 # Delimits the operator's original (pre-enhancement) brief at the END of a

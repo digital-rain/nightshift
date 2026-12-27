@@ -170,13 +170,16 @@ def build_doc_prompt(
 # switch, a limit ``max_<name>``, instructions ``janitor-<name>.md`` and a flag
 # of its name on its findings, all handled in :mod:`nightshift.janitor`.
 REVIEWS = ("thermo", "cleanup")
+# The flag on a finding of the Quant review, which is a reviewer of its own and
+# not a further review of a Janitor run. The manager sets it, never the agent.
+QUANT = "quant"
 
 
 def build_janitor_prompt(
     block: dict[str, Any], *, files: dict[str, str], output_dir: str,
     doc_files: list[dict] | None = None,
 ) -> str:
-    """Build a Janitor run's prompt: what to review, the standing instructions
+    """Build the prompt of a Janitor or Quant review run: what to review, the standing instructions
     and the playlist's own, both from the work order, and the report format.
 
     The format is this worker's own asset and not part of the instructions,
