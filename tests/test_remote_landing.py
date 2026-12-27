@@ -735,6 +735,42 @@ def test_worker_execute_no_commit_publishes_nothing(tmp_path: Path, monkeypatch)
     assert _ls_remote(bare, "refs/heads/nightshift-wip/main/10.do") == ""
 
 
+class _BlockedBackend(_NoopBackend):
+    def run(self, spec, emit_log, should_abort, on_worker_start=None) -> WorkerResult:
+        emit_log("NIGHTSHIFT_BLOCKED: already on main\n")
+        return WorkerResult(returncode=0)
+
+
+def test_a_stale_local_main_does_not_count_as_the_tasks_commits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A worker's own ``main`` can be behind the base its branch was cut from.
+    The commits between the two are not the task's, so a blocked run that
+    committed nothing is reported as blocked, not published as work."""
+    workspace, repo, repo_root, bare = _setup_manager_repo(tmp_path)
+    other = _clone(bare, tmp_path / "other")
+    (other / "theirs.txt").write_text("theirs\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-m", "landed elsewhere")
+    git(other, "push", "origin", "main")
+    tip = git(other, "rev-parse", "HEAD")
+    assert git(repo_root, "rev-parse", "main") != tip
+
+    monkeypatch.setattr(backends_mod, "require_backend", lambda name: _BlockedBackend())
+    cfg = WorkerConfig(
+        workspace=workspace, worker_id="w",
+        manager_url="http://x", rendezvous_remote="origin",
+    )
+    outcome = execute_work_order(
+        cfg, _order(repo, "10.add", tip),
+        on_phase=lambda _p: None, on_log=lambda _l: None,
+    )
+
+    assert outcome.status == "blocked"
+    assert outcome.failure_reason == "already on main"
+    assert _ls_remote(bare, "refs/heads/nightshift-wip/main/10.add") == ""
+
+
 def test_worker_execute_colocated_does_not_publish(tmp_path: Path, monkeypatch) -> None:
     workspace, repo, repo_root, bare = _setup_manager_repo(tmp_path)
     monkeypatch.setattr(backends_mod, "require_backend", lambda name: _CommittingBackend())

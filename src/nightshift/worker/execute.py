@@ -611,6 +611,7 @@ def execute_work_order(
             str(exc),
             line="worktree setup failed",
         )
+    cut_at = GitRunner(Path(wt_dir)).out("rev-parse", "HEAD")
     # Reference docs (spec §3.2). Materialise *after* the worktree is cut so
     # the target repo's object store is populated by ``prepare_worktree_base``
     # (fetch on remote workers; a no-op on co-located).
@@ -714,7 +715,9 @@ def execute_work_order(
                 line="backend configuration error",
             )
 
-        has_commits = worktree_has_commits(workspace, repo, task, queue=queue)
+        has_commits = worktree_has_commits(
+            workspace, repo, task, queue=queue, base=cut_at,
+        )
 
         captured_text = "".join(captured)
         step_signal = extract_signal(captured_text)

@@ -147,9 +147,13 @@ def cleanup_task_worktree(
 
 
 def has_commits(
-    workspace: Path, repo: str, task: str, *, queue: str | None = None
+    workspace: Path, repo: str, task: str, *, queue: str | None = None,
+    base: str | None = None,
 ) -> bool:
-    """True if the task's worktree branch has commits beyond canonical ``main``.
+    """True if the task's worktree branch has commits beyond ``base`` (default
+    canonical ``main``). A worker passes the commit it cut the branch at: its
+    clone's own ``main`` may be behind that, and would count other people's
+    commits as the task's.
 
     A worker that made no commit (a non-agentic API backend, or an agentic one
     that decided nothing was needed) leaves nothing to validate or squash. When
@@ -159,7 +163,7 @@ def has_commits(
     unmerged."""
     repo_root = workspace / repo
     branch = worktree_branch(task, queue)
-    base = main_sha(repo_root) or "HEAD"
+    base = base or main_sha(repo_root) or "HEAD"
     result = GitRunner(repo_root).run("rev-list", "--count", f"{base}..{branch}")
     try:
         return int(result.stdout.strip() or "0") > 0
