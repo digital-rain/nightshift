@@ -15,7 +15,7 @@ const REVIEWERS = {
     id: "_quant", key: "quant", title: "Quant review", name: "the Quant review",
     about: "Checks the numbers in this playlist's repository on a schedule, as a senior quant would: formulas, pricing, EV and R, "
       + "options, scenarios, projections, models and research. What it finds waits in FINDINGS, on Up Next, tagged Quant review. "
-      + "It sees what is in the repository, not what is only in a database.",
+      + "To include research kept in a database, name a read-only API for it in the extra instructions.",
     quota: "Findings per run",
   },
 };

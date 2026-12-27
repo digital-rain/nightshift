@@ -261,6 +261,7 @@ BLOCK = {"rows": [AREA], "survey": False, "max_findings": 1}
     ({"rows": [swept(AREA)], "findings": ["no frontmatter"]}, "no title"),
     ({"rows": [swept(AREA)], "findings": [brief(locations="")]}, "file:line"),
     ({"rows": [swept(AREA)], "findings": [brief(locations="a.py")]}, "file:line"),
+    ({"rows": [swept(AREA)], "findings": [brief(locations="http://h/a b")]}, "file:line"),
     ({"rows": [swept(AREA)], "add": "x"}, "must be a list"),
     ({"rows": [swept(AREA, note="n" * 300_000)]}, "larger than"),
 ])
@@ -286,6 +287,14 @@ def test_locations_may_be_a_yaml_list() -> None:
     (found,) = janitor.check_report(
         {"rows": [swept(AREA)], "findings": [text]}, BLOCK).findings
     assert (found.title, found.locations) == ("T", ["a.py:1", "b.py:2-3"])
+
+
+def test_a_location_may_be_the_url_of_something_outside_the_repo() -> None:
+    url = "http://10.0.0.1:8502/api/export/research/thesis/abc123"
+    (found,) = janitor.check_report(
+        {"rows": [swept(AREA)], "findings": [brief(locations=f"{url}, a.py:1")]}, BLOCK
+    ).findings
+    assert found.locations == [url, "a.py:1"]
 
 
 def test_read_report_takes_findings_in_filename_order(tmp_path: Path) -> None:

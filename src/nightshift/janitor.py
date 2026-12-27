@@ -132,7 +132,7 @@ def run_models(cfg: Any) -> dict[str, str]:
 
 REPORT_MAX_BYTES = 256 * 1024
 _RECORDED_KEPT = 50
-_LOCATION = re.compile(r"\S.*:\d+(-\d+)?")
+_LOCATION = re.compile(r"https?://\S+|(?!https?://)\S.*:\d+(-\d+)?")
 # The label before the answer a brief recommends, bold or as a heading. The
 # prompt asks for "Recommended answer"; older briefs also say just "Answer".
 _RECOMMENDED = re.compile(
@@ -1000,7 +1000,7 @@ def _finding(text: object) -> Finding:
             inside = False
     locations = [loc for part in raw if (loc := _unquoted(part))]
     if not locations or any(not _LOCATION.fullmatch(loc) for loc in locations):
-        raise ValueError(f"the finding {title!r} needs locations, each as file:line")
+        raise ValueError(f"the finding {title!r} needs locations, each as file:line or a URL")
     if not body.strip():
         raise ValueError(f"the finding {title!r} has no text")
     if sum(meta.get(review) is True for review in REVIEWS) > 1:

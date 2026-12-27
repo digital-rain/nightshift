@@ -39,8 +39,9 @@ The brief.
 ```
 
 - `title` and `locations` are required, and each location is `file:line` or `file:line-line`.
+  For something read from an API and not in the repository, the location is its full URL, with no spaces or commas.
 - Leave `needs_decision` out unless the operator must decide something first.
-  With it, the brief opens with a `**Question:**` line and a `**Recommended answer:**` line.
+  With it, the brief opens with a `**Question:**` line and a `**Recommended answer:**` line, unless the instructions above say to leave that line out.
 - Mark a finding of the thermo review with `thermo: true`, and one of the cleanup review with `cleanup: true`, if this run has them. Never both on one finding: each review has its own limit.
 - Any other key is ignored.
 

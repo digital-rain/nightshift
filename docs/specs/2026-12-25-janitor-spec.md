@@ -204,7 +204,7 @@ The info page shows it, for example "29 areas, 4 runs a day: a full pass takes a
 
 - for each row, a note, and whether all of it or only part was reviewed;
 - rows to add, split or retire;
-- the findings, most harmful first, each a Markdown brief with a `title`, its `locations` (`file:line`) and, if needed, `needs_decision: true`.
+- the findings, most harmful first, each a Markdown brief with a `title`, its `locations` (`file:line`, or a URL for something read from an API) and, if needed, `needs_decision: true`.
 
 **Checking the report.**
 The worker checks it so that a mistake is caught before submitting, and the manager checks it again.

@@ -208,7 +208,12 @@ With both on, *Run now* above the findings asks which one to start.
 The model is *Quant review model* in Settings → Models, and changing it needs a manager restart.
 
 It reviews what is in the repository.
-Theses or research kept only in a database are out of its reach; it can check the code, prompts and documents that produce them.
+To include theses or research kept in a database, name a read-only HTTP API for them under *Extra instructions*, with its address and paths, and then use *Discover* to add a row for each item.
+The worker's machine must be able to reach that address.
+The review is told to send only `GET` requests to the paths you name; nothing else enforces that, so prefer an API that cannot write.
+If the API does not answer, the run fails and the schedule pauses, so that nothing is recorded as reviewed unread.
+A mistake in stored text arrives as a decision with a suggested edit: make the edit yourself and then remove the finding, because a task cannot change the database.
+New rows are reviewed after the ones already waiting.
 
 ## What one worker runs at once
 
