@@ -225,7 +225,10 @@ def squash_to_main(
         case LandKind.PUSH_REJECTED:
             # Local-only mode: main kept moving under the land — transient.
             return None, outcome.detail, True
-        case LandKind.NO_CHANGES | LandKind.ADOPTED | LandKind.TRANSPORT_FAILED:
+        case LandKind.ADOPTED:
+            # No commit was made; the resolver asks ``branch_work`` first.
+            return None, outcome.detail, False
+        case LandKind.NO_CHANGES | LandKind.TRANSPORT_FAILED:
             # Unreachable in local squash mode; report rather than crash.
             return None, outcome.detail or str(outcome.kind), False
         case _:

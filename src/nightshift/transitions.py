@@ -512,6 +512,9 @@ def _landed_transition(
         # A non-landable submit whose agent landed on main directly: the run
         # records the adoption, not the worker's "no changes" line.
         result_line = "agent landed on main"
+    elif land.kind is LandKind.ADOPTED and land.sha is None:
+        # No commit of this run's own landed; "validated" would hide that.
+        result_line = land.detail or "already on main"
     else:
         result_line = outcome.result_line or land.detail or "landed"
     return Transition(

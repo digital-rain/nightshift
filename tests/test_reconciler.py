@@ -604,3 +604,73 @@ def test_reconciler_gcs_abandoned_worktrees_but_never_live_work(tmp_path: Path) 
         _reconcile(client)
         assert _task_local_branches(repo_root) == ["task-local/main/10.keep"]
         assert wt_keep.exists()
+
+
+def _submit_landable(client: TestClient, order: dict[str, Any]) -> None:
+    client.post(
+        f"/api/worker/runs/{order['run_id']}/submit",
+        json={
+            "worker_id": "w1", "lease_id": order["lease_id"], "task": order["task"],
+            "queue": "main", "title": order["title"], "status": "completed",
+            "landable": True, "backend": "claude-code", "result_line": "validated",
+        },
+    ).raise_for_status()
+    _drain_git(client)
+
+
+def _land_on_main(repo_root: Path, text: str) -> None:
+    """Another change to the file the task branch writes, landed first."""
+    (repo_root / "GENERATED.txt").write_text(text)
+    subprocess.run(["git", "add", "-A"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "landed first"], cwd=repo_root, check=True,
+        capture_output=True,
+    )
+
+
+def test_a_land_already_on_main_completes_instead_of_blocking(tmp_path: Path) -> None:
+    workspace = build_workspace(tmp_path, tasks={"10.hello": "Do a thing."})
+    with _client(workspace) as client:
+        order = _poll_with_landable_branch(client, workspace, "10.hello")
+        _land_on_main(workspace / "longitude", "done\n")
+        _submit_landable(client, order)
+        run = next(r for r in client.get("/api/runs").json() if r["id"] == order["run_id"])
+        assert run["status"] == "completed"
+        assert "already on main" in run["result_line"]
+        assert client.get("/api/blocked").json() == []
+    assert not (workspace / "nightshift-tasks/main/10.hello.md").exists()
+
+
+class _Running:
+    def poll(self) -> None:
+        return None
+
+
+def test_an_auto_resolve_waits_for_the_slot_instead_of_being_lost(tmp_path: Path) -> None:
+    workspace = build_workspace(
+        tmp_path, tasks={"10.hello": "Do a thing."}, config={"auto_resolve": True},
+    )
+    with _client(workspace) as client:
+        spawned: list[str] = []
+
+        def spawn(run_id: str, *, task: str, repo: str, **_kw: Any) -> bool:
+            spawned.append(task)
+            client.app.state.resolves[run_id] = {
+                "proc": _Running(), "repo": repo, "task": task,
+            }
+            return True
+
+        client.app.state.spawn_resolve = spawn
+        order = _poll_with_landable_branch(client, workspace, "10.hello")
+        _land_on_main(workspace / "longitude", "something else\n")
+        client.app.state.resolves["other"] = {
+            "proc": _Running(), "repo": "longitude", "task": "other",
+        }
+        _submit_landable(client, order)
+        _reconcile(client)
+        assert spawned == []
+
+        client.app.state.resolves.pop("other")
+        _reconcile(client)
+        _reconcile(client)
+        assert spawned == ["10.hello"]

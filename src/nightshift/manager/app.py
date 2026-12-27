@@ -205,6 +205,9 @@ def create_app(
     # {run_id: {"proc", "repo", "task", "queue", "origin_run_id"}}. Used to cap
     # concurrency per repo and to reap finished jobs.
     app.state.resolves = {}
+    # (queue, task) -> what an auto-resolve refused by the per-repo cap needs to
+    # start later; drained by the reconciler.
+    app.state.deferred_resolves: dict[tuple[str | None, str], dict[str, Any]] = {}
     # Environment-failure cooldowns: (worker_id, queue label) -> expiry. A
     # cooled-down worker isn't offered that queue until expiry; other workers
     # still are. Deliberately in-memory (a restart clears a cooldown early —
@@ -373,6 +376,7 @@ def create_app(
                 failure_kind=FailureKind.WORKER_LAUNCH,
             )
             return False, child_run_id, "failed to launch resolver process"
+        app.state.deferred_resolves.pop((queue, task), None)
         await _emit(
             "run_started", run_id=child_run_id, queue=queue, task=task,
             payload={"task": task, "resolve": True},
@@ -396,6 +400,8 @@ def create_app(
         all_queues=_all_queues,
         executors=executors,
         resolves=app.state.resolves,
+        deferred_resolves=app.state.deferred_resolves,
+        start_resolve=_start_resolve,
         repo_warnings=app.state.repo_warnings,
         sync_throttle=sync_throttle,
         tasks_repo=tasks_repo,

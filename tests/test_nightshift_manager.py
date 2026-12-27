@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1538,6 +1539,88 @@ def test_resolve_endpoint_unknown_run_404(tmp_path: Path) -> None:
         assert client.post("/api/runs/nope/10.x/resolve").status_code == 404
 
 
+def _seed_conflict(store: SqliteStore, run_id: str, task: str, **fields: Any) -> None:
+    """A run that failed to land, and the hold that asks for a resolve."""
+    asyncio.run(store.create_attempt(
+        run_id, task=task, queue="main", worker_id=fields.pop("worker_id", "w1"),
+        backend="claude-code", model="auto", base_ref=None, ttl_seconds=60,
+        title=task, repo="longitude", **fields,
+    ))
+    asyncio.run(store.set_task_state(
+        None, task, "blocked", blocked_reason="needs resolve: squash conflicts",
+    ))
+
+
+def test_a_resolve_refused_by_the_cap_starts_when_the_slot_frees(tmp_path: Path) -> None:
+    root = _seed(tmp_path, {"10.x": "do", "20.y": "do", "30.z": "do"})
+    store = SqliteStore()
+    app = create_app(root, store=store)
+    calls = _stub_spawn(app)
+    with TestClient(app) as client:
+        for run_id, task in (("r1", "10.x"), ("r2", "20.y"), ("r3", "30.z")):
+            _seed_conflict(store, run_id, task)
+        assert client.post("/api/runs/r1/10.x/resolve").status_code == 202
+        for run_id, task in (("r2", "20.y"), ("r3", "30.z")):
+            app.state.deferred_resolves[(None, task)] = {
+                "origin_run_id": run_id, "repo": "longitude", "title": task,
+            }
+        tick = app.state.reconciler.reconcile_once
+        client.portal.call(tick)
+        assert [c["task"] for c in calls] == ["10.x"]
+
+        # 20.y was settled by hand meanwhile; only 30.z still wants its turn.
+        client.portal.call(store.clear_task_state, None, "20.y")
+        app.state.resolves.clear()
+        client.portal.call(tick)
+        assert [c["task"] for c in calls] == ["10.x", "30.z"]
+        assert app.state.deferred_resolves == {}
+
+
+def test_a_restart_closes_the_resolves_it_orphaned(tmp_path: Path) -> None:
+    root = _seed(tmp_path, {"10.x": "do"})
+    store = SqliteStore()
+    _seed_conflict(
+        store, "c1", "10.x", worker_id="manager:resolve", state="resolving",
+    )
+    app = create_app(root, store=store)
+    _stub_spawn(app)
+    with TestClient(app) as client:
+        run = next(x for x in client.get("/api/runs").json() if x["id"] == "c1")
+        assert run["status"] == "error" and run["finished_at"]
+        assert "manager restart" in run["result_line"]
+        held = next(b for b in client.get("/api/blocked").json() if b["task"] == "10.x")
+        assert held["blocked_reason"].startswith("needs resolve: resolve interrupted")
+        assert client.post("/api/runs/c1/10.x/resolve").status_code == 202
+
+
+def test_a_restart_keeps_a_resolver_that_is_still_running(tmp_path: Path) -> None:
+    root = _seed(tmp_path, {"10.x": "do"})
+    store = SqliteStore()
+    run_id = f"survivor-{tmp_path.name}"
+    _seed_conflict(
+        store, run_id, "10.x", worker_id="manager:resolve", state="resolving",
+    )
+    resolver = subprocess.Popen([
+        sys.executable, "-c", "import time; time.sleep(60)",
+        "-m", "nightshift.manager.resolve_job", "--run-id", run_id, "--repo", "longitude",
+    ])
+    try:
+        app = create_app(root, store=store)
+        calls = _stub_spawn(app)
+        with TestClient(app) as client:
+            run = next(x for x in client.get("/api/runs").json() if x["id"] == run_id)
+            assert run["status"] == "running"
+            # It keeps its slot, so a second resolver cannot join it.
+            assert client.post(f"/api/runs/{run_id}/10.x/resolve").status_code == 409
+            resolver.kill()
+            resolver.wait()
+            assert client.post(f"/api/runs/{run_id}/10.x/resolve").status_code == 202
+            assert len(calls) == 1
+    finally:
+        resolver.kill()
+        resolver.wait()
+
+
 def test_resolve_result_completes_task(tmp_path: Path) -> None:
     root = _seed(tmp_path, {"10.x": "do"})
     store = SqliteStore()
@@ -1601,13 +1684,14 @@ def test_resolve_result_with_unresolvable_origin_rejected(tmp_path: Path) -> Non
     asyncio.run(store.update_attempt(
         "o1", state=AttemptState.LANDED, commit_sha="abc123",
     ))
-    asyncio.run(store.create_attempt(
-        "c1", task="10.x", queue="main", worker_id="manager:resolve",
-        backend="claude-code", model="auto", base_ref=None, ttl_seconds=0,
-        title="X", repo="longitude", state="resolving",
-    ))
     app = create_app(root, store=store)
     with TestClient(app) as client:
+        # After boot: startup closes the resolves an earlier process left running.
+        asyncio.run(store.create_attempt(
+            "c1", task="10.x", queue="main", worker_id="manager:resolve",
+            backend="claude-code", model="auto", base_ref=None, ttl_seconds=0,
+            title="X", repo="longitude", state="resolving",
+        ))
         r = client.post(
             "/api/worker/runs/c1/resolve-result",
             json={

@@ -1099,6 +1099,12 @@ def register_worker_api(
                     run_id, task=body.task, queue=queue, repo=repo, title=body.title,
                 )
                 response["resolving"] = started
+                if not started and _child is None:
+                    # Refused by the per-repo cap, not broken: the reconciler
+                    # starts it once the running resolve is done.
+                    app.state.deferred_resolves[(queue, body.task)] = {
+                        "origin_run_id": run_id, "repo": repo, "title": body.title,
+                    }
             return response
 
         async def _with_loc(result: LandOutcome) -> LandOutcome:

@@ -34,6 +34,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import assert_never
 
@@ -131,7 +132,8 @@ class ProduceResult:
     """What a ``produce`` callback returns: a commit object built with the
     handed-in base as parent (full ``sha``, plus the operator-facing
     ``display_sha`` — short for squash lands, matching what run rows always
-    recorded), or a terminal ``failure`` outcome (e.g. CONFLICT). ``sha`` may
+    recorded), or a terminal ``failure`` outcome (e.g. CONFLICT, or ADOPTED
+    when the change is already on the base and there is no commit to make). ``sha`` may
     equal the base itself when the production is redundant (the content is
     already on the base — the cherry path after a rescue replay)."""
 
@@ -184,6 +186,33 @@ def _merge_tree(
     return None, paths, listing
 
 
+class BranchWork(StrEnum):
+    """What a task branch still has to give to a base."""
+
+    PENDING = "pending"   # changes the base lacks, or that conflict with it
+    ON_BASE = "on_base"   # changes of its own, all of them already on the base
+    NONE = "none"         # no changes of its own: no commits, or they cancel out
+
+
+def branch_work(
+    repo_root: Path, branch: str, base: str, *, merged_tree: str | None = None
+) -> BranchWork:
+    """Classify ``branch`` against ``base``. ``merged_tree`` saves the merge when
+    the caller already ran it. Anything git cannot answer is PENDING, so work is
+    never written off on an error."""
+    git = GitRunner(repo_root)
+    tree = merged_tree or _merge_tree(git, base, branch)[0]
+    if tree is None or tree != git.out("rev-parse", f"{base}^{{tree}}"):
+        return BranchWork.PENDING
+    fork = git.out("merge-base", base, branch)
+    own = git.out("rev-parse", f"{branch}^{{tree}}")
+    if not fork or not own:
+        return BranchWork.PENDING
+    if own == git.out("rev-parse", f"{fork}^{{tree}}"):
+        return BranchWork.NONE
+    return BranchWork.ON_BASE
+
+
 def squash_produce(
     repo_root: Path, branch: str, title: str, attempt_id: str | None = None
 ) -> Callable[[str], ProduceResult]:
@@ -217,7 +246,15 @@ def squash_produce(
                 kind=LandKind.CONFLICT,
                 detail=f"squash of '{branch}' onto main failed (merge-tree)",
             ))
-        if tree == git.out("rev-parse", f"{base}^{{tree}}"):
+        work = branch_work(repo_root, branch, base, merged_tree=tree)
+        if work is BranchWork.ON_BASE:
+            # Someone else landed the same change first. The task is done; a
+            # resolve could only ever find the same empty squash.
+            return ProduceResult(failure=LandOutcome(
+                kind=LandKind.ADOPTED,
+                detail="already on main — nothing left to land",
+            ))
+        if work is BranchWork.NONE:
             # The old `git commit` refused an empty squash; keep that an error.
             return ProduceResult(failure=LandOutcome(
                 kind=LandKind.CONFLICT,

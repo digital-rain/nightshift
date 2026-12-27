@@ -15,7 +15,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 from nightshift import backends, playlists
 from nightshift.docs_resolve import DocumentUnavailable
@@ -29,6 +29,7 @@ from nightshift.events import (
     Listener,
 )
 from nightshift.git import GitRunner
+from nightshift.git.landing import BranchWork, branch_work
 from nightshift.git.refs import branch_exists
 from nightshift.git.squash import compute_code_loc, squash_to_main
 from nightshift.git.worktrees import (
@@ -169,6 +170,9 @@ def resolve_task(
 
     Diagnoses first, then acts:
 
+    * If the branch has nothing left to give, it says so at once: a change that
+      is already on ``main`` completes the task, and a branch with no changes of
+      its own is reported as such (no gate run, no agent).
     * If a plain re-squash now works (a transient blocker has cleared) it lands
       immediately — the cheap recovery path.
     * If ``main`` is still dirty (``recoverable``) it reports that: an agent can't
@@ -214,6 +218,17 @@ def resolve_task(
             failure_kind="merge_rejected",
         )
 
+    settled = _settle_without_work(
+        workspace, repo, tasks_root, task, title, meta=meta, config=config,
+        tasks_rel=tasks_rel, emit=emit, queue=queue,
+        nothing_left=(
+            "nothing to resolve: the task branch has no changes of its own. "
+            "Delete the task if its work is done, or reset it to run again."
+        ),
+    )
+    if settled is not None:
+        return settled
+
     # 1. Cheap path: re-attempt the squash. Lands transient blockers that cleared.
     emit(Event(TASK_STATUS, {"task": task, "status": "running", "phase": "commit"}))
     sha, detail, recoverable = squash_to_main(
@@ -252,6 +267,79 @@ def resolve_task(
         conflict_detail=detail, emit=emit, config=config,
         backend_name=backend_name, abort_reason=abort_reason, queue=queue,
     )
+
+
+def _already_on_main(
+    workspace: Path,
+    repo: str,
+    tasks_root: Path,
+    task: str,
+    title: str,
+    *,
+    meta: dict,
+    config: dict,
+    tasks_rel: str,
+    emit: Listener,
+    queue: str | None,
+    tele: dict[str, Any] | None = None,
+) -> TaskResult:
+    """Complete a task whose change ``main`` already has: there is no commit to
+    report, only the branch and brief to clear."""
+    teardown_worktree(workspace, repo, task, queue=queue)
+    if not task_is_evergreen(meta, task, config):
+        drop_completed_task(tasks_root, task, tasks_rel, queue=queue)
+    result_line = "resolved: already on main, nothing left to land"
+    emit(Event(TASK_RESULT, {
+        "task": task, "status": "completed", "repo": repo, "result_line": result_line,
+    }))
+    return TaskResult(
+        task=task, title=title, success=True, result_line=result_line,
+        **(tele or {}),
+    )
+
+
+def _settle_without_work(
+    workspace: Path,
+    repo: str,
+    tasks_root: Path,
+    task: str,
+    title: str,
+    *,
+    meta: dict,
+    config: dict,
+    tasks_rel: str,
+    emit: Listener,
+    queue: str | None,
+    nothing_left: str,
+    tele: dict[str, Any] | None = None,
+) -> TaskResult | None:
+    """Finish a resolve whose branch has nothing to squash; ``None`` when it has.
+
+    A change that is already on ``main`` completes the task. A branch with no
+    changes of its own proves nothing about the task, so it fails with
+    ``nothing_left`` and keeps the brief: only the operator knows which it is.
+    """
+    repo_root = workspace / repo
+    match branch_work(repo_root, worktree_branch(task, queue), "main"):
+        case BranchWork.PENDING:
+            return None
+        case BranchWork.ON_BASE:
+            return _already_on_main(
+                workspace, repo, tasks_root, task, title, meta=meta, config=config,
+                tasks_rel=tasks_rel, emit=emit, queue=queue, tele=tele,
+            )
+        case BranchWork.NONE:
+            emit(Event(TASK_RESULT, {
+                "task": task, "status": "error", "error": nothing_left, "repo": repo,
+                "result_line": nothing_left, "failure_kind": "merge_rejected",
+            }))
+            return TaskResult(
+                task=task, title=title, success=False, error=nothing_left,
+                result_line=nothing_left, failure_kind="merge_rejected",
+                **(tele or {}),
+            )
+        case never:
+            assert_never(never)
 
 
 def _land_resolved(
@@ -345,6 +433,14 @@ def _deterministic_resolve(
     if outcome == "conflict":
         abort_rebase(worktree_dir)
         return None
+
+    # A clean rebase drops commits whose change ``main`` already has, which leaves
+    # a branch git emptied itself; nothing of the task was lost.
+    if branch_work(repo_root, worktree_branch(task, queue), "main") is not BranchWork.PENDING:
+        return _already_on_main(
+            workspace, repo, tasks_root, task, title, meta=meta, config=config,
+            tasks_rel=tasks_rel, emit=emit, queue=queue,
+        )
 
     if validate_cmd is None:
         _emit_log("  validation disabled for this queue — skipping.\n")
@@ -570,6 +666,17 @@ def _agent_resolve(
                 abort_rebase(worktree_dir)
                 last_error = "resolver did not finish the rebase (conflicts remain)"
                 continue
+            settled = _settle_without_work(
+                workspace, repo, tasks_root, task, title, meta=meta,
+                config=config, tasks_rel=tasks_rel, emit=emit, queue=queue,
+                tele=tele,
+                nothing_left=(
+                    "the resolver kept none of the task's changes. Delete the task "
+                    "if main made it obsolete, or reset it to run again."
+                ),
+            )
+            if settled is not None:
+                return settled
 
         # Rebase complete (clean or resolved) — validate (unless the queue opted
         # out with an empty validate command), then squash.
@@ -671,21 +778,26 @@ def attempt_repair(
 ) -> subprocess.CompletedProcess[str]:
     """Run deterministic auto-fixes and retry validate once (interruptibly).
 
-    Ruff is run over the whole worktree (``.``); it honors the target repo's own
-    ``pyproject.toml`` / ``ruff.toml`` (selected rules, ``exclude`` globs), so the
-    repair pass stays correct without the resolver knowing the repo's layout.
+    Ruff is run over the Python files the branch changed, never the whole tree:
+    the repair is committed on the task branch, so a tree-wide format would land
+    unrelated files with it. ``--force-exclude`` keeps the target repo's own
+    ``exclude`` globs in force for files named on the command line.
     """
-    subprocess.run(
-        [".venv/bin/ruff", "check", "--fix", "--unsafe-fixes", "."],
-        cwd=worktree_dir,
-        capture_output=True,
-    )
-    subprocess.run(
-        [".venv/bin/ruff", "format", "."],
-        cwd=worktree_dir,
-        capture_output=True,
-    )
     git = GitRunner(worktree_dir)
+    changed = [
+        path
+        for path in git.run(
+            "diff", "--name-only", "--diff-filter=d", "main...HEAD", "--", "*.py", "*.pyi",
+        ).stdout.splitlines()
+        if path
+    ]
+    if changed:
+        for command in (["check", "--fix", "--unsafe-fixes"], ["format"]):
+            subprocess.run(
+                [".venv/bin/ruff", *command, "--force-exclude", "--", *changed],
+                cwd=worktree_dir,
+                capture_output=True,
+            )
     dirty = git.run("status", "--porcelain")
     if dirty.stdout.strip():
         # Best-effort commit of whatever ruff fixed: the validate retry below

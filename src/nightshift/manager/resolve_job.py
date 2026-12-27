@@ -35,6 +35,12 @@ from nightshift.spawn_daily import resolve_config
 from nightshift.worker.client import ManagerClient
 
 
+def _failure_line(error: str | None) -> str:
+    """The first lines of the error, so a blocked task says why it is blocked."""
+    lines = [line.strip() for line in (error or "").splitlines() if line.strip()]
+    return " ".join(["resolve failed:", *lines[:3]])[:200] if lines else "resolve failed"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
@@ -107,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         "landed": landed,
         "sha": sha if landed else None,
         "result_line": result.result_line
-        or ("resolved: landed" if landed else "resolve failed"),
+        or ("resolved: landed" if landed else _failure_line(result.error)),
         "failure_kind": None if landed else (result.failure_kind or FailureKind.MERGE_CONFLICT),
         "failure_reason": None if landed else (result.error or None),
         "loc": result.loc if landed else None,

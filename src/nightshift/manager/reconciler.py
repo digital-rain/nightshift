@@ -55,6 +55,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -83,9 +85,11 @@ from nightshift.git.sync import SyncThrottle
 from nightshift.git.transport import prune_rendezvous_branch, wip_ref
 from nightshift.git.worktrees import cleanup_task_worktree, worktree_branch
 from nightshift.lifecycle import (
+    RESOLVE_WORKER_ID,
     AttemptRef,
     AttemptState,
     Backoff,
+    FailureKind,
     LandingMode,
     LandKind,
     LandOutcome,
@@ -157,6 +161,51 @@ def reap_finished_resolves(resolves: dict[str, dict[str, Any]]) -> None:
         resolves.pop(rid, None)
 
 
+class _SurvivingResolve:
+    """A resolver started by an earlier manager process, seen only by its pid.
+    ``poll`` answers like ``Popen.poll``, so the cap and the reaper treat it as
+    one of ours."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def poll(self) -> int | None:
+        try:
+            # The in-app restart re-execs in place, so it can still be our child
+            # and would otherwise stay a zombie.
+            return 0 if os.waitpid(self.pid, os.WNOHANG)[0] else None
+        except ChildProcessError:
+            pass
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            return 0
+        return None
+
+
+def _running_resolvers() -> dict[str, int]:
+    """Run id -> pid of every resolver process on this machine. Raises when the
+    process list cannot be read, so nothing is declared dead on a guess."""
+    listing = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True,
+    ).stdout
+    out: dict[str, int] = {}
+    for line in listing.splitlines():
+        pid, *argv = line.split()
+        if "nightshift.manager.resolve_job" in argv and "--run-id" in argv[:-1]:
+            out[argv[argv.index("--run-id") + 1]] = int(pid)
+    return out
+
+
+def _needs_resolve(hold: dict[str, Any] | None) -> bool:
+    """True while a task is held for a resolve (not for another kind of block)."""
+    return (
+        hold is not None
+        and hold.get("state") == TaskHoldKind.BLOCKED
+        and str(hold.get("blocked_reason") or "").startswith("needs resolve")
+    )
+
+
 def _tag_ci_resolution(
     tasks_root: Path, tasks_rel: str, task: str, repo: str
 ) -> None:
@@ -195,6 +244,8 @@ class Reconciler:
         all_queues: Callable[[], list[str | None]],
         executors: ExecutorPool,
         resolves: dict[str, dict[str, Any]],
+        deferred_resolves: dict[tuple[str | None, str], dict[str, Any]],
+        start_resolve: Callable[..., Awaitable[tuple[bool, str | None, str | None]]],
         repo_warnings: set[str | None],
         # Phase 8: land recovery re-enqueues the same land job the submit path
         # runs, so it needs the app's sync throttle and the tasks-repo name
@@ -215,6 +266,8 @@ class Reconciler:
         self._all_queues = all_queues
         self._executors = executors
         self._resolves = resolves
+        self._deferred_resolves = deferred_resolves
+        self._start_resolve = start_resolve
         self._repo_warnings = repo_warnings
         self._sync_throttle = sync_throttle
         self._tasks_repo = tasks_repo
@@ -250,6 +303,7 @@ class Reconciler:
         simpler and safer than racing the freshly-opened API against a
         background recovery task."""
         await self._run_duty("mid-land recovery", self._recover_interrupted_lands)
+        await self._run_duty("orphaned resolves", self._close_orphaned_resolves)
         await self.reconcile_once()
 
     async def run_forever(self, interval: float) -> None:
@@ -269,6 +323,7 @@ class Reconciler:
         await self._run_duty("hold set/clear", self._reconcile_holds)
         await self._run_duty("worker liveness", self._mark_workers_offline)
         await self._run_duty("resolve reaping", self._reap_resolves)
+        await self._run_duty("deferred resolves", self._start_deferred_resolves)
         await self._run_duty("terminal GC", self._gc_terminal_artifacts)
 
     async def _run_duty(self, name: str, duty: Callable[[], Awaitable[None]]) -> None:
@@ -389,12 +444,14 @@ class Reconciler:
                 kind=LandKind.TRANSPORT_FAILED,
                 detail=f"recovery land job crashed: {exc}",
             )
-        if result.kind is LandKind.CONFLICT:
+        if result.kind is LandKind.CONFLICT or (
+            result.kind is LandKind.ADOPTED and result.sha is None
+        ):
             # Crash-window re-check: integrate_and_push pushes origin BEFORE
             # the local main CAS, so dying between the two leaves the trailer
             # on origin but not on local main — rung 1 misses it, and this
             # re-run's opening sync pulls the already-pushed squash, making
-            # the re-squash empty (CONFLICT). Local main has just been synced
+            # the re-squash empty ("already on main", with no sha). Local main has just been synced
             # by the land job, so a second trailer scan now proves that
             # earlier push: recover as landed instead of parking a false
             # conflict.
@@ -1199,6 +1256,60 @@ class Reconciler:
 
     async def _reap_resolves(self) -> None:
         reap_finished_resolves(self._resolves)
+
+    async def _start_deferred_resolves(self) -> None:
+        """Start the auto-resolves the per-repo cap refused, oldest first. One
+        whose task is no longer waiting for a resolve is dropped."""
+        for (queue, task), want in list(self._deferred_resolves.items()):
+            hold = await self._store().get_task_state(queue, task)
+            if not _needs_resolve(hold):
+                self._deferred_resolves.pop((queue, task), None)
+                continue
+            _started, child, _error = await self._start_resolve(
+                want["origin_run_id"], task=task, queue=queue,
+                repo=want["repo"], title=want["title"],
+            )
+            if child is not None:
+                # Launched, or failed to launch and recorded so: either way it
+                # had its turn. Without a child the cap still holds it back.
+                self._deferred_resolves.pop((queue, task), None)
+
+    async def _close_orphaned_resolves(self) -> None:
+        """Close the resolve runs a previous manager process left running. Their
+        lifetime is tracked only in memory, so after a restart nothing else would
+        ever finish them. The task stays blocked and can be resolved again.
+
+        A resolver can outlive the restart; it is taken back into the
+        bookkeeping, so it finishes normally and keeps its slot."""
+        store = self._store()
+        running: dict[str, int] | None = None
+        line = "resolve interrupted by a manager restart; resolve again"
+        for attempt in await store.list_attempts(worker_id=RESOLVE_WORKER_ID):
+            if (
+                attempt.get("state") != AttemptState.RESOLVING
+                or attempt["id"] in self._resolves
+            ):
+                continue
+            if running is None:
+                running = await asyncio.to_thread(_running_resolvers)
+            if attempt["id"] in running:
+                self._resolves[attempt["id"]] = {
+                    "proc": _SurvivingResolve(running[attempt["id"]]),
+                    "repo": attempt.get("repo"), "task": attempt["task"],
+                    "queue": self._queue_from_label(attempt.get("queue")),
+                    "origin_run_id": None,
+                }
+                continue
+            await store.update_attempt(
+                attempt["id"], state=AttemptState.CONFLICT, result_line=line,
+                failure_kind=FailureKind.MERGE_REJECTED, failure_reason=line,
+            )
+            queue, task = self._queue_from_label(attempt.get("queue")), attempt["task"]
+            if _needs_resolve(await store.get_task_state(queue, task)):
+                await store.set_task_state(
+                    queue, task, TaskHoldKind.BLOCKED,
+                    blocked_reason=f"needs resolve: {line}",
+                )
 
     async def _gc_terminal_artifacts(self) -> None:
         store = self._store()

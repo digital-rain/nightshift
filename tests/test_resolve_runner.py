@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import nightshift.backends as backends_mod
@@ -18,7 +19,7 @@ from nightshift.events import TASK_RESULT, TASK_STATUS
 from nightshift.git.squash import squash_failure_kind, squash_to_main
 from nightshift.git.worktrees import rebase_in_progress, setup_worktree
 from nightshift.repos import DEFAULT_TASKS_REPO
-from nightshift.resolve_runner import resolve_task, write_failure_log
+from nightshift.resolve_runner import attempt_repair, resolve_task, write_failure_log
 
 
 REPO = "longitude"
@@ -394,3 +395,104 @@ def test_resolve_result_carries_the_agent_telemetry(tmp_path: Path, monkeypatch)
     assert result.billing == "subscription"
     assert result.cost_usd == 0.25
     assert result.turns == 3
+
+
+# --------------------------------------------------------------------------- #
+# Branches with nothing left to land
+# --------------------------------------------------------------------------- #
+
+
+def _resolve(workspace: Path, tasks_root: Path, **kw):
+    return resolve_task(
+        workspace, REPO, tasks_root, "10.hello", "hello world",
+        emit=lambda _e: None, **kw,
+    )
+
+
+def _brief(tasks_root: Path) -> Path:
+    return tasks_root / "main" / "10.hello.md"
+
+
+def test_a_change_already_on_main_completes_the_task(tmp_path: Path) -> None:
+    workspace, tasks_root, repo_root = _full(tmp_path, tasks={"10.hello": "Do it."})
+    _commit_work_on_branch(workspace, REPO, "10.hello")
+    (repo_root / "new_file.py").write_text("print('hello')\n")
+    git_commit_all(repo_root, "someone else lands the same change")
+    tip = git(repo_root, "rev-parse", "main")
+
+    result = _resolve(workspace, tasks_root)
+
+    assert result.success and result.commit_sha is None
+    assert "already on main" in result.result_line
+    assert git(repo_root, "rev-parse", "main") == tip
+    assert not _brief(tasks_root).exists()
+    assert "task-local/main/10.hello" not in git(repo_root, "branch")
+
+
+def test_a_branch_without_changes_is_reported_and_keeps_its_brief(tmp_path: Path) -> None:
+    workspace, tasks_root, repo_root = _full(tmp_path, tasks={"10.hello": "Do it."})
+    setup_worktree(workspace, REPO, "10.hello")
+
+    result = _resolve(workspace, tasks_root)
+
+    assert not result.success
+    assert "no changes of its own" in result.result_line
+    assert _brief(tasks_root).exists()
+    assert "task-local/main/10.hello" in git(repo_root, "branch")
+
+
+def test_a_branch_whose_commits_cancel_out_is_not_called_done(tmp_path: Path) -> None:
+    workspace, tasks_root, _repo_root = _full(tmp_path, tasks={"10.hello": "Do it."})
+    worktree = _commit_work_on_branch(workspace, REPO, "10.hello")
+    git(worktree, "rm", "new_file.py")
+    git(worktree, "commit", "-m", "undo")
+
+    assert not _resolve(workspace, tasks_root).success
+    assert _brief(tasks_root).exists()
+
+
+def test_a_resolver_that_drops_the_work_stops_after_one_attempt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace, tasks_root, repo_root = _seed_conflict_repo(
+        tmp_path, branch_content="branch\n", main_content="main\n", max_attempts=2,
+    )
+
+    def _take_main(cwd: Path) -> None:
+        git(cwd, "checkout", "--ours", "shared.txt")
+        git(cwd, "add", "shared.txt")
+        subprocess.run(
+            ["git", "-c", "core.editor=true", "rebase", "--skip"],
+            cwd=cwd, check=True, capture_output=True,
+        )
+
+    stub = _StubBackend(_take_main)
+    monkeypatch.setattr(backends_mod, "get_backend", lambda *_a, **_k: stub)
+
+    result = _resolve(workspace, tasks_root)
+
+    assert not result.success and stub.calls == 1
+    assert "kept none of the task's changes" in result.result_line
+    assert _brief(tasks_root).exists()
+
+
+def test_repair_touches_only_the_files_the_branch_changed(tmp_path: Path) -> None:
+    workspace, _tasks_root, repo_root = _full(tmp_path, tasks={"10.hello": "Do it."})
+    (repo_root / "untouched.py").write_text("x = {  'a':1 }\n")
+    git_commit_all(repo_root, "unformatted file on main")
+    worktree = setup_worktree(workspace, REPO, "10.hello")
+    (worktree / "mine.py").write_text("y = {  'b':2 }\n")
+    git(worktree, "add", "mine.py")
+    git(worktree, "commit", "-m", "work")
+    if not (worktree / ".venv").exists():
+        (worktree / ".venv" / "bin").mkdir(parents=True)
+    ruff = worktree / ".venv" / "bin" / "ruff"
+    if not ruff.exists():
+        ruff.symlink_to(Path(sys.executable).parent / "ruff")
+
+    attempt_repair(
+        worktree, subprocess.CompletedProcess([], 1, "", ""), validate_cmd=["true"],
+    )
+
+    assert (worktree / "mine.py").read_text() == 'y = {"b": 2}\n'
+    assert git(worktree, "diff", "--name-only", "main", "--", "*.py") == "mine.py"
