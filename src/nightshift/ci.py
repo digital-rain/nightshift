@@ -208,6 +208,10 @@ def check_repo_ci(
         # High enough to see every workflow that ran at the tip, not just the
         # newest one: a green sibling must not be able to mask a red CI run.
         "20",
+        # A scheduled run (longitude's nightly integration suite) is not a
+        # verdict on the commit: it must never mark the branch broken.
+        "--event",
+        "push",
         "--json",
         "status,conclusion,headSha,url,workflowName",
     )

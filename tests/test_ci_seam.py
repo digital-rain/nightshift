@@ -157,6 +157,14 @@ def test_run_list_limit_sees_sibling_workflows():
     assert limit >= 10, "a --limit of 1 can never see a sibling run at the tip"
 
 
+def test_only_runs_started_by_a_push_decide_the_verdict():
+    """A red nightly suite says nothing about the commit; it must not pause the queue."""
+    gh = _StubGh(0, _runs())
+    check_repo_ci(Path("/nonexistent"), runner=gh)
+    args = gh.run_list_call()
+    assert args[args.index("--event") + 1] == "push"
+
+
 # --------------------------------------------------------------------------
 # The flap: runs are evidence about the commit they ran on, so the verdict is
 # anchored to the branch tip -- never inferred from run ordering.
