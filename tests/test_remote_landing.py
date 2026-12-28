@@ -478,6 +478,22 @@ def test_sync_main_to_origin_fast_forwards(tmp_path: Path) -> None:
     assert (repo_root / "ahead.txt").exists()
 
 
+def test_fetches_leave_fetch_head_to_the_operator(tmp_path: Path) -> None:
+    """A fetch that writes FETCH_HEAD during the operator's ``git pull`` makes
+    it fail with "Cannot rebase onto multiple branches"."""
+    workspace, repo, repo_root, bare = _setup_manager_repo(tmp_path)
+    other = _clone(bare, tmp_path / "other")
+    advanced = _commit(other, "ahead.txt")
+    git(other, "push", "origin", "HEAD:main", "HEAD:refs/heads/wip/t")
+    fetch_head = repo_root / ".git" / "FETCH_HEAD"
+    fetch_head.write_text("the operator's\n")
+
+    assert sync_main_to_origin(workspace, repo, "origin") == advanced
+    assert prepare_worktree_base(workspace, repo, "origin", advanced) == advanced
+    assert fetch_rendezvous_branch(workspace, repo, "origin", "wip/t", "t") == advanced
+    assert fetch_head.read_text() == "the operator's\n"
+
+
 def test_sync_main_to_origin_none_without_remote_main(tmp_path: Path) -> None:
     workspace = build_workspace(tmp_path, repos=("longitude",), main_repo="longitude")
     repo_root = workspace / "longitude"
@@ -506,8 +522,8 @@ def test_maybe_sync_main_to_origin_throttles_fetch(tmp_path: Path, monkeypatch) 
     real_run = GitRunner.run
 
     def _run(self: GitRunner, *args: str):
-        if args[:2] == ("fetch", "origin"):
-            fetch_calls.append(["git", *args])
+        if args[0] == "fetch":
+            fetch_calls.append(list(args))
         return real_run(self, *args)
 
     monkeypatch.setattr(GitRunner, "run", _run)
@@ -515,7 +531,7 @@ def test_maybe_sync_main_to_origin_throttles_fetch(tmp_path: Path, monkeypatch) 
     assert maybe_sync_main_to_origin(
         workspace, repo, "origin", min_interval_seconds=60.0, throttle=throttle,
     ) == advanced
-    assert fetch_calls == [["git", "fetch", "origin", "main"]]
+    assert len(fetch_calls) == 1
 
     fetch_calls.clear()
     (other / "ahead2.txt").write_text("more\n")
@@ -535,7 +551,7 @@ def test_maybe_sync_main_to_origin_throttles_fetch(tmp_path: Path, monkeypatch) 
         workspace, repo, "origin", min_interval_seconds=60.0, force=True,
         throttle=throttle,
     ) == again
-    assert fetch_calls == [["git", "fetch", "origin", "main"]]
+    assert len(fetch_calls) == 1
 
 
 # --------------------------------------------------------------------------- #

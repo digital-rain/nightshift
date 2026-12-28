@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from nightshift.git import GitRunner
-from nightshift.git.refs import commit_sha, rev_parse
+from nightshift.git.refs import commit_sha, fetch_main, rev_parse
 from nightshift.git.worktrees import queue_slug, worktree_branch
 
 
@@ -105,7 +105,9 @@ def fetch_rendezvous_branch(
     error (the caller maps that to a recoverable land failure)."""
     repo_root = workspace / repo
     branch = worktree_branch(task, queue)
-    fetch = GitRunner(repo_root).run("fetch", "-f", remote, f"{wip_ref}:refs/heads/{branch}")
+    fetch = GitRunner(repo_root).run(
+        "fetch", "--no-write-fetch-head", "-f", remote, f"{wip_ref}:refs/heads/{branch}"
+    )
     if not fetch.ok:
         return None
     return rev_parse(repo_root, branch)
@@ -137,7 +139,7 @@ def prepare_worktree_base(
         return "HEAD"
     repo_root = workspace / repo
     # Best-effort fetch: the reachability check below is what actually decides.
-    GitRunner(repo_root).run("fetch", remote, "main")
+    fetch_main(repo_root, remote)
     if commit_sha(repo_root, base_ref) is not None:
         return base_ref
     return commit_sha(repo_root, f"refs/remotes/{remote}/main") or "HEAD"

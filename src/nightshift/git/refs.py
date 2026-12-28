@@ -35,6 +35,19 @@ def commit_sha(repo_root: Path, ref: str) -> str | None:
     )
 
 
+def fetch_main(repo_root: Path, remote: str) -> str | None:
+    """Fetch ``<remote>``'s ``main``; return its commit, or ``None`` on failure.
+
+    ``FETCH_HEAD`` is left alone. It is one file per clone, and a fetch that
+    writes it while the operator runs ``git pull`` gives that pull two branches:
+    "fatal: Cannot rebase onto multiple branches"."""
+    tracking = f"refs/remotes/{remote}/main"
+    fetch = GitRunner(repo_root).run(
+        "fetch", "--no-write-fetch-head", remote, f"+refs/heads/main:{tracking}"
+    )
+    return commit_sha(repo_root, tracking) if fetch.ok else None
+
+
 def published_base(repo_root: Path, remote: str) -> str | None:
     """The newest commit of canonical ``main`` that ``<remote>/main`` also has,
     per the remote-tracking ref (no fetch here).

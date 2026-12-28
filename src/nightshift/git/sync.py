@@ -34,10 +34,10 @@ from nightshift.git.locks import repo_lock
 from nightshift.git.refs import (
     advance_checkout,
     checkout_state,
+    fetch_main,
     is_ancestor,
     main_sha,
     replay_commit,
-    rev_parse,
     update_main_cas,
 )
 from nightshift.preflight import invalidate_lock_marker, lock_changed_between
@@ -93,7 +93,7 @@ def maybe_sync_main_to_origin(
     round-trip and return the current local ``main``. Otherwise:
 
     1. ``git fetch <remote> main``
-    2. Compare local ``main`` to ``FETCH_HEAD`` (no work when already current)
+    2. Compare local ``main`` to the fetched commit (no work when already current)
     3. When local ``main`` is **strictly behind**, fast-forward the ref (CAS)
        and advance the checkout best-effort (operator WIP is carried, never
        clobbered — an overlap leaves the checkout behind ``main``)
@@ -214,10 +214,7 @@ def _sync_main_to_origin_impl(
     module docstring for the fast-forward / divergence-replay model)."""
     repo_root = workspace / repo
     git = GitRunner(repo_root)
-    fetch = git.run("fetch", remote, "main")
-    if not fetch.ok:
-        return None
-    target = rev_parse(repo_root, "FETCH_HEAD")
+    target = fetch_main(repo_root, remote)
     if target is None:
         return None
     head = main_sha(repo_root)
