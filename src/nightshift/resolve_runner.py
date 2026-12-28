@@ -173,13 +173,9 @@ def resolve_task(
     * If the branch has nothing left to give, it says so at once: a change that
       is already on ``main`` completes the task, and a branch with no changes of
       its own is reported as such (no gate run, no agent).
-    * If a plain re-squash now works (a transient blocker has cleared) it lands
-      immediately — the cheap recovery path.
-    * If ``main`` is still dirty (``recoverable``) it reports that: an agent can't
-      touch the operator's unrelated local edits.
-    * Otherwise try a deterministic rebase onto ``main``, re-validate, and squash
-      (no agent) — the common recovery when ``main`` was fixed out-of-band after a
-      post-run validation failure.
+    * Otherwise it rebases onto ``main``, re-validates, and squashes (no agent).
+      Nothing lands without that validation, even when it would squash cleanly:
+      the branch may be here because it failed, and ``main`` has moved since.
     * When that hits rebase conflicts, an agent rebases, resolves them,
       re-validates, and squashes — bounded by ``max_resolve_attempts``.
 
@@ -229,42 +225,18 @@ def resolve_task(
     if settled is not None:
         return settled
 
-    # 1. Cheap path: re-attempt the squash. Lands transient blockers that cleared.
-    emit(Event(TASK_STATUS, {"task": task, "status": "running", "phase": "commit"}))
-    sha, detail, recoverable = squash_to_main(
-        workspace, repo, task, title, queue=queue
-    )
-    if sha is not None:
-        return _land_resolved(
-            workspace, repo, tasks_root, task, title,
-            sha=sha, meta=meta, config=config, tasks_rel=tasks_rel,
-            emit=emit, queue=queue,
-        )
-
-    if recoverable:
-        # Transient blocker (e.g. main has uncommitted edits): not an agent's job.
-        emit(Event(TASK_RESULT, {
-            "task": task, "status": "error", "error": detail, "repo": repo,
-            "result_line": "blocked — clear main, then resolve",
-            "recoverable": True, "failure_kind": "merge_rejected",
-        }))
-        return TaskResult(
-            task=task, title=title, success=False, error=detail,
-            failure_kind="merge_rejected",
-        )
-
-    # 2. Deterministic path: rebase onto main, re-validate, squash (no agent).
-    det = _deterministic_resolve(
+    # 1. Rebase onto main, re-validate, squash (no agent).
+    outcome = _deterministic_resolve(
         workspace, repo, tasks_root, task, title, meta=meta, config=config,
         tasks_rel=tasks_rel, emit=emit, queue=queue,
     )
-    if det is not None:
-        return det
+    if isinstance(outcome, TaskResult):
+        return outcome
 
-    # 3. Rebase conflicts: hand it to the agent.
+    # 2. Conflicts: hand them to the agent.
     return _agent_resolve(
         workspace, repo, tasks_root, task, title,
-        conflict_detail=detail, emit=emit, config=config,
+        conflict_detail=outcome, emit=emit, config=config,
         backend_name=backend_name, abort_reason=abort_reason, queue=queue,
     )
 
@@ -387,12 +359,12 @@ def _deterministic_resolve(
     tasks_rel: str,
     emit: Listener,
     queue: str | None = None,
-) -> TaskResult | None:
+) -> TaskResult | str:
     """Rebase the preserved branch onto ``main``, re-run validation, and squash.
 
     Returns a :class:`TaskResult` on success or on a terminal failure (rebase
     error, validate still failing after auto-repair, recoverable squash
-    blocker). Returns ``None`` when the rebase paused on conflicts so the
+    blocker). Returns git's account of the conflict when there is one, so the
     caller can escalate to :func:`_agent_resolve`.
     """
     repo_root = workspace / repo
@@ -432,7 +404,7 @@ def _deterministic_resolve(
         )
     if outcome == "conflict":
         abort_rebase(worktree_dir)
-        return None
+        return rebase_detail
 
     # A clean rebase drops commits whose change ``main`` already has, which leaves
     # a branch git emptied itself; nothing of the task was lost.
@@ -496,7 +468,7 @@ def _deterministic_resolve(
             task=task, title=title, success=False, error=squash_detail,
             failure_kind="merge_rejected",
         )
-    return None
+    return squash_detail
 
 
 def _agent_resolve(

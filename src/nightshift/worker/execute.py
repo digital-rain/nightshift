@@ -31,11 +31,16 @@ from nightshift.docs_resolve import DocumentUnavailable
 from nightshift.git import GitError, GitRunner
 from nightshift.git.transport import prepare_worktree_base, publish_task_branch
 from nightshift.git.worktrees import has_commits as worktree_has_commits
-from nightshift.git.worktrees import setup_worktree, teardown_worktree
+from nightshift.git.worktrees import (
+    link_worktree_artifacts,
+    setup_worktree,
+    teardown_worktree,
+)
 from nightshift.lifecycle import FailureKind, Outcome, RunStatus
 from nightshift.model_id import split_model
 from nightshift.preflight import (
     ensure_env_synced,
+    ensure_node_modules_synced,
     preflight_cmd_from_blob,
     run_interruptible,
 )
@@ -668,6 +673,23 @@ def execute_work_order(
                     pre.detail or f"{preflight_display} failed",
                     line="preflight failed (environment not provisioned)",
                 )
+            node = ensure_node_modules_synced(
+                workspace / repo, Path(wt_dir), env=env, should_abort=should_abort
+            )
+            if (stopped := abort_outcome()) is not None:
+                return stopped
+            if not node.ok:
+                return fail(
+                    FailureKind.PREFLIGHT_FAILED,
+                    node.detail,
+                    line="preflight failed (node_modules not installed)",
+                )
+            if node.detail:
+                on_log(f"  preflight: node_modules not checked: {node.detail}\n")
+            if node.synced:
+                on_log("  preflight: node_modules installed from package-lock.json\n")
+                # A first install: the worktree was cut with nothing to link to.
+                link_worktree_artifacts(workspace / repo, Path(wt_dir))
             # Back to the worker phase: without this the agent run below would
             # be shown (and timed — Outcome.timings) as "preflight".
             on_phase("worker")

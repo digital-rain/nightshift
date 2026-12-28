@@ -103,13 +103,7 @@ def setup_worktree(
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
     git.must("worktree", "add", str(wt_dir), "-b", branch, base)
 
-    for target in SYMLINK_TARGETS:
-        src = repo_root / target
-        dst = wt_dir / target
-        if src.exists() and not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.symlink_to(src)
-
+    link_worktree_artifacts(repo_root, wt_dir)
     return wt_dir
 
 
@@ -171,7 +165,7 @@ def has_commits(
         return True
 
 
-def _link_worktree_artifacts(repo_root: Path, worktree_dir: Path) -> None:
+def link_worktree_artifacts(repo_root: Path, worktree_dir: Path) -> None:
     """Symlink build artifacts (`.venv`, node_modules) from the target repo into
     ``worktree_dir`` so a re-attached worktree can run ``just validate``."""
     for target in SYMLINK_TARGETS:
@@ -200,7 +194,7 @@ def ensure_worktree_for_branch(
         GitRunner(repo_root).run("worktree", "add", str(wt_dir), branch)
     if not wt_dir.exists():
         return None
-    _link_worktree_artifacts(repo_root, wt_dir)
+    link_worktree_artifacts(repo_root, wt_dir)
     return wt_dir
 
 

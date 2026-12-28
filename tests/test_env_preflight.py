@@ -15,6 +15,7 @@ Covers three layers:
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from nightshift.git.sync import maybe_sync_main_to_origin
 from nightshift.preflight import (
     DEFAULT_PREFLIGHT_CMD,
     ensure_env_synced,
+    ensure_node_modules_synced,
     lock_changed_between,
     lock_fingerprint,
     preflight_cmd_from_blob,
@@ -404,3 +406,98 @@ def test_execute_config_failed_is_an_environment_failure(tmp_path: Path, monkeyp
     assert outcome.failure_kind == "backend_unavailable"
     assert "claude_billing=api" in (outcome.failure_reason or "")
     assert outcome.result_line == "backend configuration error"
+
+
+# --------------------------------------------------------------------------- #
+# node_modules — installed from the task's package-lock.json
+# --------------------------------------------------------------------------- #
+
+UI = "services/dashboard_ui"
+
+
+def _node_repo(tmp_path: Path, npm: str) -> tuple[Path, Path, dict[str, str]]:
+    """A checkout with an old ``node_modules``, a worktree with a newer lockfile
+    that links to it, and an environment whose ``npm`` is the script ``npm``."""
+    workspace = build_workspace(tmp_path)
+    repo, worktree = workspace / "longitude", tmp_path / "wt"
+    (repo / UI / "node_modules").mkdir(parents=True)
+    (repo / UI / "node_modules/old").touch()
+    (worktree / UI).mkdir(parents=True)
+    (worktree / UI / "package.json").write_text("{}")
+    (worktree / UI / "package-lock.json").write_text("v2")
+    (worktree / UI / "node_modules").symlink_to(repo / UI / "node_modules")
+    fake = tmp_path / "bin/npm"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\necho run >> {tmp_path}/calls\n{npm}\n")
+    fake.chmod(0o755)
+    return repo, worktree, {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+
+
+def test_node_modules_follow_the_tasks_lockfile(tmp_path: Path) -> None:
+    repo, worktree, env = _node_repo(
+        tmp_path, "mkdir node_modules && cp package-lock.json node_modules/from"
+    )
+
+    assert ensure_node_modules_synced(repo, worktree, env=env).synced
+    linked = worktree / UI / "node_modules"
+    assert (linked / "from").read_text() == "v2"
+    assert not (linked / "old").exists()
+    assert not list((repo / ".git").glob("nightshift-npm-*"))
+
+    # Unchanged: nothing runs. Changed: it installs again.
+    assert not ensure_node_modules_synced(repo, worktree, env=env).synced
+    (worktree / UI / "package-lock.json").write_text("v3")
+    assert ensure_node_modules_synced(repo, worktree, env=env).synced
+    assert (linked / "from").read_text() == "v3"
+    assert (tmp_path / "calls").read_text() == "run\n" * 2
+
+
+def test_a_failed_npm_ci_keeps_the_old_node_modules(tmp_path: Path) -> None:
+    repo, worktree, env = _node_repo(tmp_path, "echo offline >&2; exit 1")
+
+    for _ in range(2):  # and the next task tries again
+        result = ensure_node_modules_synced(repo, worktree, env=env)
+        assert not result.ok
+        assert "offline" in result.detail
+        assert (repo / UI / "node_modules/old").exists()
+    assert (tmp_path / "calls").read_text() == "run\n" * 2
+
+
+def test_node_modules_are_left_alone_without_npm_or_a_lockfile(tmp_path: Path) -> None:
+    repo, worktree, env = _node_repo(tmp_path, "exit 1")
+    assert ensure_node_modules_synced(repo, worktree, env={**env, "PATH": ""}).ok
+    (worktree / UI / "package-lock.json").unlink()
+    assert ensure_node_modules_synced(repo, worktree, env=env).ok
+    assert not (tmp_path / "calls").exists()
+
+
+def test_a_task_gets_node_modules_installed_before_the_agent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Nothing was there to link when the worktree was cut."""
+    workspace = build_workspace(tmp_path, tasks={"00.demo": "Do a thing."})
+    repo = workspace / "longitude"
+    (repo / "package.json").write_text("{}")
+    (repo / "package-lock.json").write_text("v1")
+    git_commit_all(repo, "add a node package")
+    fake = tmp_path / "bin/npm"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nmkdir node_modules && touch node_modules/eslint\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+    seen: list[bool] = []
+
+    class _Backend(_SpyBackend):
+        def run(self, spec, *args, **kwargs) -> WorkerResult:
+            seen.append((Path(spec.cwd) / "node_modules/eslint").exists())
+            return super().run(spec, *args, **kwargs)
+
+    monkeypatch.setattr(backends_mod, "require_backend", lambda _p: _Backend())
+    cfg = WorkerConfig(
+        workspace=workspace, worker_id="w", manager_url="http://x",
+        models=["ollama-cloud/gpt-oss:120b"],
+    )
+    execute_work_order(
+        cfg, _order("true"), on_phase=lambda _p: None, on_log=lambda _l: None
+    )
+    assert seen == [True]

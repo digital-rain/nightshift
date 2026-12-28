@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from nightshift.billing import (
     scrub_cli_auth,
 )
 from nightshift.git import GitRunner
+from nightshift.git.worktrees import SYMLINK_TARGETS
 
 
 def _tracked_changes(repo_root: Path) -> list[str]:
@@ -274,6 +276,93 @@ def _sync_env(
     # and we want the marker to reflect the state we actually synced to.
     _write_lock_marker(repo_root, lock_fingerprint(repo_root) or fingerprint)
     return PreflightResult(ok=True, synced=True, display=display)
+
+
+NPM_CI = ("npm", "ci", "--include=dev", "--no-audit", "--no-fund")
+
+
+def ensure_node_modules_synced(
+    repo_root: Path,
+    worktree: Path,
+    *,
+    env: dict[str, str],
+    should_abort: Callable[[], Any] | None = None,
+) -> PreflightResult:
+    """Make each shared ``node_modules`` match the task's ``package-lock.json``.
+
+    The lockfile is read from ``worktree``: a worker's own checkout can be behind
+    the commit the task was cut from. As with the venv, a fingerprint inside the
+    folder makes the usual case a compare. No-op without a lockfile, and on a box
+    without npm, which could not run the repo's dashboard checks anyway.
+    """
+    synced = False
+    for target in SYMLINK_TARGETS:
+        package = worktree / Path(target).parent
+        lockfile = package / "package-lock.json"
+        if Path(target).name != "node_modules" or not lockfile.is_file():
+            continue
+        if shutil.which("npm", path=env.get("PATH")) is None:
+            return PreflightResult(ok=True, synced=synced, detail="npm not found")
+        fingerprint = hashlib.sha256(lockfile.read_bytes()).hexdigest()
+        live = repo_root / target
+        with _SYNC_LOCK:
+            marker = live / LOCK_MARKER_NAME
+            if marker.is_file() and marker.read_text().strip() == fingerprint:
+                continue
+            error = _install_node_modules(
+                repo_root, package, live, fingerprint, env=env, should_abort=should_abort
+            )
+        if error is not None:
+            return PreflightResult(ok=False, synced=True, detail=error)
+        synced = True
+    return PreflightResult(ok=True, synced=synced)
+
+
+def _install_node_modules(
+    repo_root: Path,
+    package: Path,
+    live: Path,
+    fingerprint: str,
+    *,
+    env: dict[str, str],
+    should_abort: Callable[[], Any] | None,
+) -> str | None:
+    """Install ``package``'s lockfile and swap the result in as ``live``.
+
+    ``npm ci`` in place would empty a folder other runs are using, and leave it
+    empty if it failed. Returns what went wrong, or ``None``.
+    """
+    # Inside the git dir: git ignores it, and it is on the same disk as ``live``.
+    git_dir = GitRunner(repo_root).out(
+        "rev-parse", "--path-format=absolute", "--git-common-dir"
+    )
+    staging = Path(tempfile.mkdtemp(prefix="nightshift-npm-", dir=git_dir))
+    try:
+        for name in ("package.json", "package-lock.json", ".npmrc"):
+            if (package / name).is_file():
+                shutil.copy2(package / name, staging / name)
+        proc = run_interruptible(
+            list(NPM_CI), cwd=staging, env=env, should_abort=should_abort or (lambda: None)
+        )
+        if proc.returncode != 0:
+            return (proc.stdout[-500:] + "\n" + proc.stderr[-1500:]).strip() or "npm ci failed"
+        fresh, old = staging / "node_modules", staging / "old"
+        fresh.mkdir(exist_ok=True)  # npm makes none for a package without dependencies
+        (fresh / LOCK_MARKER_NAME).write_text(fingerprint + "\n")
+        live.parent.mkdir(parents=True, exist_ok=True)
+        if live.exists():
+            live.rename(old)
+        try:
+            fresh.rename(live)
+        except OSError:
+            if old.exists():
+                old.rename(live)
+            raise
+    except OSError as exc:
+        return f"could not install {live}: {exc}"
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return None
 
 
 def kill_process_group(proc: subprocess.Popen) -> None:

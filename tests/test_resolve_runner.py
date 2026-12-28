@@ -263,14 +263,9 @@ def test_resolve_task_unknown_provider_yields_typed_failure(tmp_path: Path) -> N
     assert task_results and task_results[-1]["failure_kind"] == "backend_unavailable"
 
 
-def test_resolve_deterministic_rebase_after_main_fixed(
-    tmp_path: Path, monkeypatch,
-) -> None:
+def test_resolve_deterministic_rebase_after_main_fixed(tmp_path: Path) -> None:
     """When main was broken then fixed out-of-band, deterministic resolve rebases
     the preserved branch, re-validates, and lands without an agent."""
-    import nightshift.resolve_runner as resolve_mod
-    from nightshift.git import squash as squash_mod
-
     validate = "true"
     workspace, tasks_root, repo_root = _full(
         tmp_path,
@@ -295,28 +290,34 @@ def test_resolve_deterministic_rebase_after_main_fixed(
     git(repo_root, "add", "main_ok")
     git(repo_root, "commit", "-m", "main fixed")
 
-    real_squash = squash_mod.squash_to_main
-    squash_calls: list[int] = []
-
-    def _squash_once_then_real(*args, **kwargs):
-        squash_calls.append(1)
-        if len(squash_calls) == 1:
-            return None, "simulated stale-base squash failure", False
-        return real_squash(*args, **kwargs)
-
-    monkeypatch.setattr(resolve_mod, "squash_to_main", _squash_once_then_real)
-
     events: list = []
     result = resolve_task(
         workspace, REPO, tasks_root, "10.hello", "hello world", emit=events.append
     )
     assert result.success, result.error
-    assert len(squash_calls) == 2  # cheap path failed, deterministic path landed
     assert (repo_root / "branch_ok").exists()
     assert (repo_root / "main_ok").exists()
     assert "task-local/main/10.hello" not in git(repo_root, "branch")
     phases = [e.payload.get("phase") for e in events if e.type == TASK_STATUS]
     assert "validate" in phases
+
+
+def test_resolve_does_not_land_a_clean_merge_that_fails_validation(tmp_path: Path) -> None:
+    workspace, tasks_root, repo_root = _full(
+        tmp_path, tasks={"10.hello": "Do something."}, config={"validate": "false"},
+    )
+    worktree = setup_worktree(workspace, REPO, "10.hello")
+    (worktree / "broken").write_text("x\n")
+    git(worktree, "add", "broken")
+    git(worktree, "commit", "-m", "agent work")
+    before = git(repo_root, "rev-parse", "main")
+
+    result = resolve_task(workspace, REPO, tasks_root, "10.hello", "hello world")
+
+    assert not result.success
+    assert result.failure_kind == "validation_error"
+    assert git(repo_root, "rev-parse", "main") == before
+    assert "task-local/main/10.hello" in git(repo_root, "branch")
 
 
 class _RefusingBackend:

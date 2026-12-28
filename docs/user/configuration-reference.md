@@ -381,7 +381,7 @@ Per-queue `config.json` keys layer over `<tasks_root>/config.json` (a store-wide
 |---|---|
 | `repo` | Target repo (bare child name) this queue's tasks run against. |
 | `validate` | Validate command for this queue (overrides the manager-wide `validate`; empty string disables). |
-| `preflight` | Environment preflight command run in the worktree before the agent (default `uv sync --frozen`; empty string disables). |
+| `preflight` | Environment preflight command run in the worktree before the agent (default `uv sync --frozen`; empty string disables). It also installs the shared `node_modules` with `npm ci` when the task's `package-lock.json` has changed. |
 | `max_turns` | Default turn cap for the queue's tasks. |
 | `workflow_models` | Map of workflow *role* → model pin for this queue (e.g. `{"planner": "anthropic/claude-opus-4-8", "implementor": "claude-code/claude-sonnet-4-6"}`). Resolved per the §3.2 ladder: a brief's own `model`/`planner_model` wins, then this map, then the manager defaults. |
 | `ci_monitoring` | Default `false`. Watch this queue's bound repo for a failing GitHub Actions run on `main`: hold the queue's tasks while it is red and queue a CI-resolution task. Toggled from Repos → Queue bindings, or the playlist's detail page. |
